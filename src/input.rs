@@ -26,6 +26,11 @@ pub fn unicode_keysym(codepoint: u32) -> Option<u32> {
     })
 }
 
+/// Keypad keys send their digit keysym with NumLock on, else navigation.
+fn keypad(num: bool, digit: u32, navigation: u32) -> u32 {
+    if num { digit } else { navigation }
+}
+
 pub fn scancode(
     code: u8,
     extended: bool,
@@ -115,79 +120,19 @@ pub fn scancode(
         0x3b..=0x44 => 0xffbe + u32::from(code - 0x3b),
         0x45 => 0xff7f,
         0x46 => 0xff14,
-        0x47 => {
-            if num {
-                0xffb7
-            } else {
-                0xff50
-            }
-        }
-        0x48 => {
-            if num {
-                0xffb8
-            } else {
-                0xff52
-            }
-        }
-        0x49 => {
-            if num {
-                0xffb9
-            } else {
-                0xff55
-            }
-        }
+        0x47 => keypad(num, 0xffb7, 0xff50),
+        0x48 => keypad(num, 0xffb8, 0xff52),
+        0x49 => keypad(num, 0xffb9, 0xff55),
         0x4a => 0xffad,
-        0x4b => {
-            if num {
-                0xffb4
-            } else {
-                0xff51
-            }
-        }
+        0x4b => keypad(num, 0xffb4, 0xff51),
         0x4c => 0xffb5,
-        0x4d => {
-            if num {
-                0xffb6
-            } else {
-                0xff53
-            }
-        }
+        0x4d => keypad(num, 0xffb6, 0xff53),
         0x4e => 0xffab,
-        0x4f => {
-            if num {
-                0xffb1
-            } else {
-                0xff57
-            }
-        }
-        0x50 => {
-            if num {
-                0xffb2
-            } else {
-                0xff54
-            }
-        }
-        0x51 => {
-            if num {
-                0xffb3
-            } else {
-                0xff56
-            }
-        }
-        0x52 => {
-            if num {
-                0xffb0
-            } else {
-                0xff63
-            }
-        }
-        0x53 => {
-            if num {
-                0xffae
-            } else {
-                0xffff
-            }
-        }
+        0x4f => keypad(num, 0xffb1, 0xff57),
+        0x50 => keypad(num, 0xffb2, 0xff54),
+        0x51 => keypad(num, 0xffb3, 0xff56),
+        0x52 => keypad(num, 0xffb0, 0xff63),
+        0x53 => keypad(num, 0xffae, 0xffff),
         0x57 => 0xffc8,
         0x58 => 0xffc9,
         _ => return None,
