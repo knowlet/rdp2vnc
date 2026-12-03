@@ -44,6 +44,12 @@ jobs:
         run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
       - name: Test
         run: cargo test --locked --all-targets
+      - name: Experimental EGFX pixel round-trip
+        if: runner.os == 'Linux'
+        run: cargo test --locked --features experimental-egfx --test egfx_pixels
+      - name: Reliable UDP loopback fixture (no production option)
+        if: runner.os == 'Linux'
+        run: env -u SSLKEYLOGFILE cargo test --locked --features experimental-egfx --lib udp_fixture
       - name: Lint
         run: cargo clippy --locked --all-targets -- -D warnings
       - name: Format

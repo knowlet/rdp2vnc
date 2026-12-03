@@ -1763,6 +1763,11 @@ dependencies = [
 ]
 
 [[package]]
+name = "ironrdp-bulk"
+version = "0.1.1"
+source = "git+https://github.com/Devolutions/IronRDP?rev=8e76c3168da578826d8fd707503655ea16bd3392#8e76c3168da578826d8fd707503655ea16bd3392"
+
+[[package]]
 name = "ironrdp-cliprdr"
 version = "0.7.0"
 source = "git+https://github.com/Devolutions/IronRDP?rev=8e76c3168da578826d8fd707503655ea16bd3392#8e76c3168da578826d8fd707503655ea16bd3392"
@@ -1830,6 +1835,20 @@ source = "git+https://github.com/Devolutions/IronRDP?rev=8e76c3168da578826d8fd70
 dependencies = [
  "ironrdp-core",
  "ironrdp-dvc",
+ "ironrdp-pdu",
+ "tracing",
+]
+
+[[package]]
+name = "ironrdp-egfx"
+version = "0.3.0"
+source = "git+https://github.com/Devolutions/IronRDP?rev=8e76c3168da578826d8fd707503655ea16bd3392#8e76c3168da578826d8fd707503655ea16bd3392"
+dependencies = [
+ "bit_field",
+ "bitflags 2.13.2",
+ "ironrdp-core",
+ "ironrdp-dvc",
+ "ironrdp-graphics",
  "ironrdp-pdu",
  "tracing",
 ]
@@ -1988,6 +2007,7 @@ dependencies = [
  "ironrdp-displaycontrol",
  "ironrdp-dvc",
  "ironrdp-echo",
+ "ironrdp-egfx",
  "ironrdp-error",
  "ironrdp-graphics",
  "ironrdp-pdu",
@@ -2006,6 +2026,24 @@ dependencies = [
  "tokio-rustls",
  "tracing",
  "x509-cert",
+]
+
+[[package]]
+name = "ironrdp-session"
+version = "0.11.0"
+source = "git+https://github.com/Devolutions/IronRDP?rev=8e76c3168da578826d8fd707503655ea16bd3392#8e76c3168da578826d8fd707503655ea16bd3392"
+dependencies = [
+ "ironrdp-bulk",
+ "ironrdp-core",
+ "ironrdp-displaycontrol",
+ "ironrdp-dvc",
+ "ironrdp-egfx",
+ "ironrdp-error",
+ "ironrdp-graphics",
+ "ironrdp-pdu",
+ "ironrdp-rdpei",
+ "ironrdp-svc",
+ "tracing",
 ]
 
 [[package]]
@@ -3220,7 +3258,19 @@ dependencies = [
  "directories",
  "flate2",
  "getrandom 0.4.3",
+ "ironrdp-async",
+ "ironrdp-connector",
+ "ironrdp-core",
+ "ironrdp-dvc",
+ "ironrdp-egfx",
+ "ironrdp-graphics",
+ "ironrdp-pdu",
+ "ironrdp-rdpeudp-tokio",
  "ironrdp-server",
+ "ironrdp-session",
+ "ironrdp-svc",
+ "ironrdp-tls",
+ "ironrdp-tokio",
  "md-5 0.11.0",
  "num-bigint 0.5.1",
  "ratatui",
