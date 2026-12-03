@@ -211,7 +211,7 @@ def scenario(client: str, mode: str, root: Path, codec: str) -> None:
         common = [client, f"/v:127.0.0.1:{port}", "/u:ci", "/cert:ignore", "/sec:nla",
                   "/p:display-fixture-only-password", "/bpp:32",
                   "/gdi:sw", "/log-level:INFO", "-decorations"]
-        common += (["/size:400x300", "/tune:DesktopResize:off"] if non_resizing
+        common += (["/size:400x300", "/tune:FreeRDP_DesktopResize:off"] if non_resizing
                    else ["/size:800x600", "/dynamic-resolution"])
         if codec == "nsc":
             # Advertise NSCodec without RemoteFX/RDPGFX so this exercises the
