@@ -3,7 +3,7 @@
 //! on a dedicated reader; cancellation of a partial message closes the wire.
 use crate::{
     auth,
-    framebuffer::Frame,
+    framebuffer::{Frame, Snapshot},
     transport::{BoxWire, Endpoint},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -15,7 +15,7 @@ use std::{
     time::Duration,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio_rustls::rustls::pki_types::{
     CertificateDer,
     pem::{self, PemObject},
@@ -59,6 +59,10 @@ pub enum Input {
     PointerMove {
         mask: u8,
         position: Arc<Mutex<(u16, u16)>>,
+    },
+    /// Update button state at the last position sent by the writer.
+    PointerButtons {
+        mask: u8,
     },
     Reset,
 }
@@ -380,13 +384,16 @@ impl Client {
 
     pub async fn run(
         self,
-        frames: watch::Sender<Arc<Frame>>,
+        frames: watch::Sender<Arc<Snapshot>>,
         inputs: mpsc::Receiver<Input>,
         fps: u16,
     ) -> Result<()> {
         ensure!((1..=60).contains(&fps), "fps must be 1..60");
         let (reader, writer) = tokio::io::split(self.stream);
         let (requests, request_rx) = mpsc::channel(1);
+        // Hextile/ZRLE headers contain many tiny reads. Buffer them rather than
+        // issuing a separate socket/SSH read for each primitive.
+        let reader = tokio::io::BufReader::with_capacity(256 * 1024, reader);
         let read = read_frames(reader, self.frame, frames, requests, fps);
         let write = write_inputs(writer, inputs, request_rx);
         tokio::pin!(read, write);
@@ -417,25 +424,43 @@ async fn pointer<W: AsyncWrite + Unpin>(w: &mut W, mask: u8, x: u16, y: u16) -> 
     w.write_u16(y).await?;
     Ok(())
 }
+struct RefreshRequest {
+    incremental: bool,
+    width: u16,
+    height: u16,
+    completed: oneshot::Sender<tokio::time::Instant>,
+}
+
 async fn write_inputs<W: AsyncWrite + Unpin>(
     mut writer: W,
     mut input: mpsc::Receiver<Input>,
-    mut requests: mpsc::Receiver<(bool, u16, u16)>,
+    mut requests: mpsc::Receiver<RefreshRequest>,
 ) -> Result<()> {
     let mut pressed = BTreeSet::new();
     let mut position = (0, 0);
     loop {
         enum Event {
             Input(Input),
-            Refresh(bool, u16, u16),
+            Refresh(RefreshRequest),
         }
         let event = tokio::select! {
             event=input.recv()=>match event{Some(e)=>Event::Input(e),None=>return Ok(())},
-            request=requests.recv()=>match request{Some((i,w,h))=>Event::Refresh(i,w,h),None=>return Ok(())},
+            request=requests.recv()=>match request{Some(request)=>Event::Refresh(request),None=>return Ok(())},
         };
         tokio::time::timeout(Duration::from_secs(10), async {
             match event {
-                Event::Refresh(i, w, h) => refresh(&mut writer, i, w, h).await?,
+                Event::Refresh(request) => {
+                    refresh(
+                        &mut writer,
+                        request.incremental,
+                        request.width,
+                        request.height,
+                    )
+                    .await?;
+                    let _ = request.completed.send(tokio::time::Instant::now());
+                    // refresh() already flushed the request.
+                    return Ok(());
+                }
                 Event::Input(Input::Key { down, keysym }) => {
                     if down {
                         ensure!(
@@ -461,6 +486,9 @@ async fn write_inputs<W: AsyncWrite + Unpin>(
                 Event::Input(Input::Pointer { mask, x, y }) => {
                     position = (x, y);
                     pointer(&mut writer, mask, x, y).await?;
+                }
+                Event::Input(Input::PointerButtons { mask }) => {
+                    pointer(&mut writer, mask, position.0, position.1).await?;
                 }
                 Event::Input(Input::Reset) => {
                     for keysym in std::mem::take(&mut pressed) {
@@ -695,11 +723,13 @@ fn inflate(inflater: &mut flate2::Decompress, input: &[u8], limit: usize) -> Res
 async fn read_frames<R: AsyncRead + Unpin>(
     mut r: R,
     mut frame: Frame,
-    frames: watch::Sender<Arc<Frame>>,
-    requests: mpsc::Sender<(bool, u16, u16)>,
+    frames: watch::Sender<Arc<Snapshot>>,
+    requests: mpsc::Sender<RefreshRequest>,
     fps: u16,
 ) -> Result<()> {
     let mut inflater = flate2::Decompress::new(true);
+    let period = Duration::from_secs_f64(1.0 / f64::from(fps));
+    let mut next_request = tokio::time::Instant::now() + period;
     loop {
         match r
             .read_u8()
@@ -766,13 +796,32 @@ async fn read_frames<R: AsyncRead + Unpin>(
                 }
                 ensure!(count != 65535 || last, "missing LastRect marker");
                 if count > 0 {
-                    frames.send_replace(Arc::new(frame.clone()));
+                    let snapshot = frame.snapshot();
+                    // A redundant server update must not wake the RDP encoder.
+                    // The snapshot remains complete when the watch reader skips
+                    // intermediate frames; only unchanged tile storage is shared.
+                    if !snapshot.same_pixels(&frames.borrow()) {
+                        frames.send_replace(Arc::new(snapshot));
+                    }
                 }
-                tokio::time::sleep(Duration::from_secs_f64(1.0 / f64::from(fps))).await;
+                // Pace from completed writes, not from enqueue time: input
+                // may keep the writer busy before it gets to this request.
+                // A slow response or decode needs no extra delay.
+                tokio::time::sleep_until(next_request).await;
+                let (completed, sent_at) = oneshot::channel();
                 requests
-                    .send((!resized, frame.width, frame.height))
+                    .send(RefreshRequest {
+                        incremental: !resized,
+                        width: frame.width,
+                        height: frame.height,
+                        completed,
+                    })
                     .await
                     .context("VNC writer stopped")?;
+                next_request = sent_at
+                    .await
+                    .context("VNC refresh write did not complete")?
+                    + period;
             }
             1 => {
                 r.read_u8().await?;
@@ -850,6 +899,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn button_only_changes_use_the_last_sent_pointer_and_keep_keys_held() {
+        let (tx, rx) = mpsc::channel(16);
+        let (_request_tx, requests) = mpsc::channel(1);
+        for input in [
+            Input::Key {
+                down: true,
+                keysym: 97,
+            },
+            Input::Pointer {
+                mask: 5,
+                x: 4,
+                y: 90,
+            },
+            Input::PointerMove {
+                mask: 5,
+                position: Arc::new(Mutex::new((6, 92))),
+            },
+            Input::PointerButtons { mask: 4 },
+            Input::PointerButtons { mask: 0 },
+            Input::Key {
+                down: false,
+                keysym: 97,
+            },
+            Input::Pointer {
+                mask: 0,
+                x: 99,
+                y: 100,
+            },
+        ] {
+            tx.send(input).await.unwrap();
+        }
+        drop(tx);
+        let mut wire = Vec::new();
+        write_inputs(&mut wire, rx, requests).await.unwrap();
+        let expected: &[&[u8]] = &[
+            &[4, 1, 0, 0, 0, 0, 0, 97],
+            &[5, 5, 0, 4, 0, 90],
+            &[5, 5, 0, 6, 0, 92],
+            &[5, 4, 0, 6, 0, 92],
+            &[5, 0, 0, 6, 0, 92],
+            &[4, 0, 0, 0, 0, 0, 0, 97],
+            &[5, 0, 0, 99, 0, 100],
+        ];
+        assert_eq!(wire, expected.concat());
+    }
+
+    #[tokio::test]
     async fn writer_sends_latest_motion_and_preserves_button_edges() {
         use ironrdp_server::{MouseButton, MouseEvent, RdpServerInputHandler};
         let (tx, rx) = mpsc::channel(16);
@@ -881,6 +977,98 @@ mod tests {
                 5, 0, 3, 232, 0, 10, 5, 1, 3, 232, 0, 10, 5, 1, 7, 208, 0, 20, 5, 0, 7, 208, 0, 20,
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn refresh_cadence_starts_when_the_writer_finishes_the_request() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            const FPS: u16 = 5;
+            let period = Duration::from_millis(200);
+            let (wire, mut peer) = tokio::io::duplex(1);
+            let (reader, writer) = tokio::io::split(wire);
+            let mut frame = Frame::new(2, 2).unwrap();
+            let (frames, _frame_rx) = watch::channel(Arc::new(frame.snapshot()));
+            let (requests, request_rx) = mpsc::channel(1);
+            let queued = requests.clone();
+            let (inputs, input_rx) = mpsc::channel(2);
+            let io = tokio::spawn(async move {
+                tokio::select! {
+                    result = read_frames(reader, frame, frames, requests, FPS) => result,
+                    result = write_inputs(writer, input_rx, request_rx) => result,
+                }
+            });
+
+            // The one-byte wire stalls an ordinary key press partway through
+            // the writer while the reader finishes a framebuffer update.
+            inputs
+                .send(Input::Key {
+                    down: true,
+                    keysym: 97,
+                })
+                .await
+                .unwrap();
+            assert_eq!(peer.read_u8().await.unwrap(), 4);
+            peer.write_all(&[0; 4]).await.unwrap(); // An empty framebuffer update.
+            while queued.capacity() != 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            tokio::time::sleep(period * 2).await;
+
+            let mut rest_of_press = [0; 7];
+            peer.read_exact(&mut rest_of_press).await.unwrap();
+            assert_eq!(rest_of_press, [1, 0, 0, 0, 0, 0, 97]);
+            let mut request = [0; 10];
+            let expected = [3, 1, 0, 0, 0, 0, 0, 2, 0, 2];
+            // Stall the request itself as well, so recording its start
+            // (rather than successful completion) cannot pass this test.
+            request[0] = peer.read_u8().await.unwrap();
+            assert_eq!(request[0], 3);
+            tokio::time::sleep(period * 2).await;
+            peer.read_exact(&mut request[1..]).await.unwrap();
+            assert_eq!(request, expected);
+            let first_completed = tokio::time::Instant::now();
+
+            peer.write_all(&[0; 4]).await.unwrap();
+            peer.read_exact(&mut request).await.unwrap();
+            assert_eq!(request, expected);
+            assert!(
+                first_completed.elapsed() >= period * 3 / 4,
+                "refresh was sent too soon after the previously blocked write"
+            );
+
+            // An input edge still goes out while the reader is holding the
+            // next refresh; the pacing delay must not park the input writer.
+            peer.write_all(&[0; 4]).await.unwrap();
+            inputs
+                .send(Input::Key {
+                    down: false,
+                    keysym: 97,
+                })
+                .await
+                .unwrap();
+            let mut release = [0; 8];
+            tokio::time::timeout(period * 3 / 4, peer.read_exact(&mut release))
+                .await
+                .expect("pacing blocked an input release")
+                .unwrap();
+            assert_eq!(release, [4, 0, 0, 0, 0, 0, 0, 97]);
+            peer.read_exact(&mut request).await.unwrap();
+            assert_eq!(request, expected);
+
+            // When the server itself takes longer than the interval, the
+            // reader does not add another full interval after its response.
+            tokio::time::sleep(period + Duration::from_millis(50)).await;
+            peer.write_all(&[0; 4]).await.unwrap();
+            tokio::time::timeout(period * 3 / 4, peer.read_exact(&mut request))
+                .await
+                .expect("slow response incurred another refresh delay")
+                .unwrap();
+            assert_eq!(request, expected);
+            drop(peer);
+            assert!(io.await.unwrap().is_err());
+        })
+        .await
+        .expect("test RFB exchange timed out");
     }
 
     #[test]
@@ -954,7 +1142,7 @@ mod tests {
             allow_insecure: false,
             ca: None,
         };
-        let client = Client::handshake(
+        let mut client = Client::handshake(
             Box::new(client),
             &"localhost".parse().unwrap(),
             true,
@@ -963,14 +1151,14 @@ mod tests {
         .await
         .unwrap();
         assert!(client.apple);
-        let (tx, mut rx) = watch::channel(Arc::new(client.frame.clone()));
+        let (tx, mut rx) = watch::channel(Arc::new(client.frame.snapshot()));
         let (_input_tx, input_rx) = mpsc::channel(8);
         let task = tokio::spawn(client.run(tx, input_rx, 60));
         tokio::time::timeout(Duration::from_secs(2), rx.changed())
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(rx.borrow().pixels, [1, 2, 3, 0, 4, 5, 6, 0]);
+        assert_eq!(rx.borrow().to_pixels(), [1, 2, 3, 0, 4, 5, 6, 0]);
         server_task.await.unwrap();
         let _ = task.await;
     }

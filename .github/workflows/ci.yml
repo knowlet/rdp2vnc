@@ -84,10 +84,18 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends freerdp3-x11 xvfb xauth xdotool python3-pil
+          sudo apt-get install -y --no-install-recommends freerdp3-x11 freerdp3-dev pkg-config xvfb xauth xdotool python3-pil
       - name: Real FreeRDP loopback integration
         if: runner.os == 'Linux'
         run: xvfb-run -a -s '-screen 0 1024x768x24' /usr/bin/python3 tests/e2e_freerdp.py
+      - name: Display resize and damage interoperability
+        if: runner.os == 'Linux'
+        run: |
+          xvfb-run -a -s '-screen 0 1280x1024x24' /usr/bin/python3 tests/display_e2e.py
+          xvfb-run -a -s '-screen 0 1280x1024x24' /usr/bin/python3 tests/display_e2e.py --codec nsc
+      - name: Legacy RDP6 encoded rectangle coverage
+        if: runner.os == 'Linux'
+        run: cargo test --locked --features benchmark --example display_benchmark
       - name: Loopback connection resource stress
         if: runner.os == 'Linux'
         run: /usr/bin/python3 tests/stress_connections.py

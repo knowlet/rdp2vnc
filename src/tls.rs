@@ -177,10 +177,17 @@ pub fn profile(args: &Args) -> Result<()> {
     } else {
         args.listen.to_string()
     };
-    let profile = format!(
-        "full address:s:{address}\r\nusername:s:{}\r\nenablecredsspsupport:i:1\r\nauthentication level:i:1\r\nredirectclipboard:i:0\r\naudiomode:i:2\r\n",
+    let mut profile = format!(
+        "full address:s:{address}\r\nusername:s:{}\r\nenablecredsspsupport:i:1\r\nauthentication level:i:1\r\nredirectclipboard:i:0\r\naudiomode:i:2\r\nsmart sizing:i:1\r\n",
         args.rdp_username
     );
+    match args.resolution {
+        rdp2vnc::viewport::Resolution::Auto => profile.push_str("dynamic resolution:i:1\r\n"),
+        rdp2vnc::viewport::Resolution::Fixed(width, height) => profile.push_str(&format!(
+            "desktopwidth:i:{width}\r\ndesktopheight:i:{height}\r\ndynamic resolution:i:0\r\n"
+        )),
+        rdp2vnc::viewport::Resolution::Native => profile.push_str("dynamic resolution:i:0\r\n"),
+    }
     private_write(path, profile.as_bytes())?;
     eprintln!(
         "Wrote {} (no password); replace localhost with the gateway hostname when connecting remotely.",
@@ -339,6 +346,28 @@ mod tests {
         let text = fs::read_to_string(path).unwrap();
         assert!(text.lines().any(|line| line == "authentication level:i:1"));
         assert!(text.lines().any(|line| line == "enablecredsspsupport:i:1"));
+        assert!(text.lines().any(|line| line == "dynamic resolution:i:1"));
+        assert!(text.lines().any(|line| line == "smart sizing:i:1"));
+        assert!(!text.to_ascii_lowercase().contains("password"));
+    }
+
+    #[test]
+    fn fixed_profile_matches_canvas_without_changing_authentication() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut args = Args::parse_from(["rdp2vnc", "--resolution", "2048x1536"]);
+        let path = dir.path().join("fixed.rdp");
+        args.rdp_file = Some(path.clone());
+        profile(&args).unwrap();
+        let text = fs::read_to_string(path).unwrap();
+        for line in [
+            "desktopwidth:i:2048",
+            "desktopheight:i:1536",
+            "dynamic resolution:i:0",
+            "authentication level:i:1",
+            "enablecredsspsupport:i:1",
+        ] {
+            assert!(text.lines().any(|actual| actual == line), "{line}");
+        }
         assert!(!text.to_ascii_lowercase().contains("password"));
     }
 

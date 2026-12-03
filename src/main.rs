@@ -50,7 +50,7 @@ async fn main() -> Result<()> {
         ca: args.vnc_ca.clone(),
     };
     eprintln!("Connecting to VNC {} …", target.authority());
-    let client = tokio::time::timeout(Duration::from_secs(30), async {
+    let mut client = tokio::time::timeout(Duration::from_secs(30), async {
         let (wire, protected) =
             transport::connect(target, args.ssh.as_deref(), args.ssh_port).await?;
         rfb::Client::handshake(wire, target, protected, &options).await
@@ -73,7 +73,7 @@ async fn main() -> Result<()> {
         )
     })?;
     tls::profile(&args)?;
-    let (frames, receiver) = watch::channel(Arc::new(client.frame.clone()));
+    let (frames, receiver) = watch::channel(Arc::new(client.frame.snapshot()));
     let (inputs, input_rx) = mpsc::channel(256);
     let fatal = Arc::new(Notify::new());
     let mac = match args.keymap {
@@ -92,6 +92,8 @@ async fn main() -> Result<()> {
         },
         read_only: args.read_only,
         mac,
+        resolution: args.resolution,
+        nscodec: !args.no_nscodec,
     };
     let mut vnc = tokio::spawn(client.run(frames, input_rx, args.fps));
     eprintln!(

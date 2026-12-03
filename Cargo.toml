@@ -7,6 +7,13 @@ license = "Apache-2.0"
 description = "A minimal, secure-by-default RDP-to-VNC CLI bridge"
 repository = "https://github.com/knowlet/rdp2vnc"
 
+[features]
+benchmark = ["ironrdp-server/__bench"]
+
+[[example]]
+name = "display_benchmark"
+required-features = ["benchmark"]
+
 [dependencies]
 anyhow = "1"
 async-trait = "0.1"
@@ -18,7 +25,9 @@ des = { version = "0.9", features = ["zeroize"] }
 directories = "6"
 flate2 = "1"
 getrandom = "0.4"
-ironrdp-server = { git = "https://github.com/Devolutions/IronRDP", rev = "8e76c3168da578826d8fd707503655ea16bd3392", default-features = false, features = ["helper"] }
+ironrdp-server = { git = "https://github.com/Devolutions/IronRDP", rev = "1f4dee6bb95366a35fe5d3fac308089626bab610", default-features = false, features = ["helper", "nscodec"] }
+ironrdp-displaycontrol = { git = "https://github.com/Devolutions/IronRDP", rev = "1f4dee6bb95366a35fe5d3fac308089626bab610" }
+ironrdp-pdu = { git = "https://github.com/Devolutions/IronRDP", rev = "1f4dee6bb95366a35fe5d3fac308089626bab610" }
 md-5 = "0.11"
 num-bigint = "0.5"
 ratatui = "0.30"
