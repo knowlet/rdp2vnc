@@ -15,7 +15,7 @@ use std::{
     time::Duration,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio_rustls::rustls::pki_types::{
     CertificateDer,
     pem::{self, PemObject},
@@ -420,25 +420,43 @@ async fn pointer<W: AsyncWrite + Unpin>(w: &mut W, mask: u8, x: u16, y: u16) -> 
     w.write_u16(y).await?;
     Ok(())
 }
+struct RefreshRequest {
+    incremental: bool,
+    width: u16,
+    height: u16,
+    completed: oneshot::Sender<tokio::time::Instant>,
+}
+
 async fn write_inputs<W: AsyncWrite + Unpin>(
     mut writer: W,
     mut input: mpsc::Receiver<Input>,
-    mut requests: mpsc::Receiver<(bool, u16, u16)>,
+    mut requests: mpsc::Receiver<RefreshRequest>,
 ) -> Result<()> {
     let mut pressed = BTreeSet::new();
     let mut position = (0, 0);
     loop {
         enum Event {
             Input(Input),
-            Refresh(bool, u16, u16),
+            Refresh(RefreshRequest),
         }
         let event = tokio::select! {
             event=input.recv()=>match event{Some(e)=>Event::Input(e),None=>return Ok(())},
-            request=requests.recv()=>match request{Some((i,w,h))=>Event::Refresh(i,w,h),None=>return Ok(())},
+            request=requests.recv()=>match request{Some(request)=>Event::Refresh(request),None=>return Ok(())},
         };
         tokio::time::timeout(Duration::from_secs(10), async {
             match event {
-                Event::Refresh(i, w, h) => refresh(&mut writer, i, w, h).await?,
+                Event::Refresh(request) => {
+                    refresh(
+                        &mut writer,
+                        request.incremental,
+                        request.width,
+                        request.height,
+                    )
+                    .await?;
+                    let _ = request.completed.send(tokio::time::Instant::now());
+                    // refresh() already flushed the request.
+                    return Ok(());
+                }
                 Event::Input(Input::Key { down, keysym }) => {
                     if down {
                         ensure!(
@@ -699,7 +717,7 @@ async fn read_frames<R: AsyncRead + Unpin>(
     mut r: R,
     mut frame: Frame,
     frames: watch::Sender<Arc<Snapshot>>,
-    requests: mpsc::Sender<(bool, u16, u16)>,
+    requests: mpsc::Sender<RefreshRequest>,
     fps: u16,
 ) -> Result<()> {
     let mut inflater = flate2::Decompress::new(true);
@@ -779,14 +797,24 @@ async fn read_frames<R: AsyncRead + Unpin>(
                         frames.send_replace(Arc::new(snapshot));
                     }
                 }
-                // Cap request cadence, not response time + decode time + an
-                // unconditional frame delay. Slow responses need no extra wait.
+                // Pace from completed writes, not from enqueue time: input
+                // may keep the writer busy before it gets to this request.
+                // A slow response or decode needs no extra delay.
                 tokio::time::sleep_until(next_request).await;
+                let (completed, sent_at) = oneshot::channel();
                 requests
-                    .send((!resized, frame.width, frame.height))
+                    .send(RefreshRequest {
+                        incremental: !resized,
+                        width: frame.width,
+                        height: frame.height,
+                        completed,
+                    })
                     .await
                     .context("VNC writer stopped")?;
-                next_request = tokio::time::Instant::now() + period;
+                next_request = sent_at
+                    .await
+                    .context("VNC refresh write did not complete")?
+                    + period;
             }
             1 => {
                 r.read_u8().await?;
@@ -895,6 +923,98 @@ mod tests {
                 5, 0, 3, 232, 0, 10, 5, 1, 3, 232, 0, 10, 5, 1, 7, 208, 0, 20, 5, 0, 7, 208, 0, 20,
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn refresh_cadence_starts_when_the_writer_finishes_the_request() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            const FPS: u16 = 5;
+            let period = Duration::from_millis(200);
+            let (wire, mut peer) = tokio::io::duplex(1);
+            let (reader, writer) = tokio::io::split(wire);
+            let mut frame = Frame::new(2, 2).unwrap();
+            let (frames, _frame_rx) = watch::channel(Arc::new(frame.snapshot()));
+            let (requests, request_rx) = mpsc::channel(1);
+            let queued = requests.clone();
+            let (inputs, input_rx) = mpsc::channel(2);
+            let io = tokio::spawn(async move {
+                tokio::select! {
+                    result = read_frames(reader, frame, frames, requests, FPS) => result,
+                    result = write_inputs(writer, input_rx, request_rx) => result,
+                }
+            });
+
+            // The one-byte wire stalls an ordinary key press partway through
+            // the writer while the reader finishes a framebuffer update.
+            inputs
+                .send(Input::Key {
+                    down: true,
+                    keysym: 97,
+                })
+                .await
+                .unwrap();
+            assert_eq!(peer.read_u8().await.unwrap(), 4);
+            peer.write_all(&[0; 4]).await.unwrap(); // An empty framebuffer update.
+            while queued.capacity() != 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            tokio::time::sleep(period * 2).await;
+
+            let mut rest_of_press = [0; 7];
+            peer.read_exact(&mut rest_of_press).await.unwrap();
+            assert_eq!(rest_of_press, [1, 0, 0, 0, 0, 0, 97]);
+            let mut request = [0; 10];
+            let expected = [3, 1, 0, 0, 0, 0, 0, 2, 0, 2];
+            // Stall the request itself as well, so recording its start
+            // (rather than successful completion) cannot pass this test.
+            request[0] = peer.read_u8().await.unwrap();
+            assert_eq!(request[0], 3);
+            tokio::time::sleep(period * 2).await;
+            peer.read_exact(&mut request[1..]).await.unwrap();
+            assert_eq!(request, expected);
+            let first_completed = tokio::time::Instant::now();
+
+            peer.write_all(&[0; 4]).await.unwrap();
+            peer.read_exact(&mut request).await.unwrap();
+            assert_eq!(request, expected);
+            assert!(
+                first_completed.elapsed() >= period * 3 / 4,
+                "refresh was sent too soon after the previously blocked write"
+            );
+
+            // An input edge still goes out while the reader is holding the
+            // next refresh; the pacing delay must not park the input writer.
+            peer.write_all(&[0; 4]).await.unwrap();
+            inputs
+                .send(Input::Key {
+                    down: false,
+                    keysym: 97,
+                })
+                .await
+                .unwrap();
+            let mut release = [0; 8];
+            tokio::time::timeout(period * 3 / 4, peer.read_exact(&mut release))
+                .await
+                .expect("pacing blocked an input release")
+                .unwrap();
+            assert_eq!(release, [4, 0, 0, 0, 0, 0, 0, 97]);
+            peer.read_exact(&mut request).await.unwrap();
+            assert_eq!(request, expected);
+
+            // When the server itself takes longer than the interval, the
+            // reader does not add another full interval after its response.
+            tokio::time::sleep(period + Duration::from_millis(50)).await;
+            peer.write_all(&[0; 4]).await.unwrap();
+            tokio::time::timeout(period * 3 / 4, peer.read_exact(&mut request))
+                .await
+                .expect("slow response incurred another refresh delay")
+                .unwrap();
+            assert_eq!(request, expected);
+            drop(peer);
+            assert!(io.await.unwrap().is_err());
+        })
+        .await
+        .expect("test RFB exchange timed out");
     }
 
     #[test]

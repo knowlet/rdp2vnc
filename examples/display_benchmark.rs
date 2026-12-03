@@ -441,16 +441,31 @@ mod tests {
     use super::*;
     use ironrdp_pdu::bitmap::BitmapUpdateData;
 
+    fn mark_coverage(
+        covered: &mut [bool],
+        stride: usize,
+        left: usize,
+        top: usize,
+        width: usize,
+        height: usize,
+    ) {
+        for y in top..top + height {
+            let start = y * stride + left;
+            covered[start..start + width].fill(true);
+        }
+    }
+
     async fn validate_legacy_coverage(encoder: &mut UpdateEncoder, bitmaps: Vec<BitmapUpdate>) {
         for bitmap in bitmaps {
-            let expected = usize::from(bitmap.width.get()) * usize::from(bitmap.height.get());
+            let stride = usize::from(bitmap.width.get());
+            let height = usize::from(bitmap.height.get());
             let (left, top, right, bottom) = (
                 bitmap.x,
                 bitmap.y,
                 bitmap.x + bitmap.width.get(),
                 bitmap.y + bitmap.height.get(),
             );
-            let mut covered = 0usize;
+            let mut covered = vec![false; stride * height];
             let mut updates = encoder.update(DisplayUpdate::Bitmap(bitmap));
             while let Some(fragment) = updates.next().await {
                 let fragment = fragment.unwrap();
@@ -467,11 +482,37 @@ mod tests {
                         rectangle.rectangle.bottom - rectangle.rectangle.top + 1,
                         rectangle.height
                     );
-                    covered += usize::from(rectangle.width) * usize::from(rectangle.height);
+                    mark_coverage(
+                        &mut covered,
+                        stride,
+                        usize::from(rectangle.rectangle.left - left),
+                        usize::from(rectangle.rectangle.top - top),
+                        usize::from(rectangle.width),
+                        usize::from(rectangle.height),
+                    );
                 }
             }
-            assert_eq!(covered, expected, "legacy encoder lost rows or columns");
+            if let Some(i) = covered.iter().position(|&pixel| !pixel) {
+                panic!(
+                    "legacy encoder missed pixel ({}, {})",
+                    usize::from(left) + i % stride,
+                    usize::from(top) + i / stride,
+                );
+            }
         }
+    }
+
+    #[test]
+    fn duplicate_rectangle_cannot_mask_missing_pixels() {
+        let mut covered = [false; 6];
+        mark_coverage(&mut covered, 3, 0, 0, 3, 1);
+        mark_coverage(&mut covered, 3, 0, 0, 3, 1);
+        // Two full rows were reported, but both were the same row.
+        assert_eq!(covered, [true, true, true, false, false, false]);
+        mark_coverage(&mut covered, 3, 1, 1, 2, 1);
+        assert_eq!(covered, [true, true, true, false, true, true]);
+        mark_coverage(&mut covered, 3, 0, 1, 1, 1);
+        assert!(covered.into_iter().all(|pixel| pixel));
     }
 
     #[tokio::test]

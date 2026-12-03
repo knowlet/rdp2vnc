@@ -13,8 +13,8 @@ use ironrdp_pdu::rdp::capability_sets::{
 };
 use ironrdp_server::{
     BitmapUpdate, ConnectionHandler, ConnectionInfo, Credentials, DesktopSize, DisplayContext,
-    DisplayUpdate, KeyboardEvent, MouseEvent, RdpServer, RdpServerDisplay, RdpServerDisplayUpdates,
-    RdpServerInputHandler, ServerError, ServerErrorExt, ServerResult,
+    DisplayUpdate, KeyboardEvent, MouseButton, MouseEvent, RdpServer, RdpServerDisplay,
+    RdpServerDisplayUpdates, RdpServerInputHandler, ServerError, ServerErrorExt, ServerResult,
 };
 use std::{
     collections::VecDeque,
@@ -92,12 +92,14 @@ impl Display {
             let frame = self.frames.borrow();
             (frame.width, frame.height)
         };
-        *self.viewport.lock().expect("viewport lock") =
-            Viewport::new(source, canvas).expect("validated display size");
-        if let Some(admission) = &self.admission
-            && admission.admitted.load(Ordering::Acquire)
-        {
+        let viewport = Viewport::new(source, canvas).expect("validated display size");
+        if let Some(admission) = &self.admission {
+            let mut pointer = admission.pointer.lock().expect("pointer presentation lock");
+            *self.viewport.lock().expect("viewport lock") = viewport;
+            pointer.reactivating = false;
             admission.presentation_ready.store(true, Ordering::Release);
+        } else {
+            *self.viewport.lock().expect("viewport lock") = viewport;
         }
     }
 
@@ -133,6 +135,7 @@ impl Display {
             first: true,
             size,
             negotiated_size: self.negotiated_size.clone(),
+            admission: self.admission.clone(),
             viewport: self.viewport.clone(),
             renderer: Renderer::new(),
             pending: VecDeque::new(),
@@ -153,6 +156,7 @@ struct Updates {
     first: bool,
     size: (u16, u16),
     negotiated_size: Arc<Mutex<Option<(u16, u16)>>>,
+    admission: Option<Arc<Admission>>,
     viewport: Arc<Mutex<Viewport>>,
     renderer: Renderer,
     pending: VecDeque<BitmapUpdate>,
@@ -247,9 +251,16 @@ impl RdpServerDisplayUpdates for Updates {
             if desired != self.size {
                 self.size = desired;
                 *self.negotiated_size.lock().expect("display size lock") = Some(desired);
-                *self.viewport.lock().expect("viewport lock") =
-                    Viewport::new((frame.width, frame.height), desired)
-                        .expect("validated display size");
+                // Resize requests a new canvas, but it is not yet active.
+                // IronRDP delivers its queued pointer events before updates() on
+                // reactivation. Keep the last active viewport through that drain.
+                if let Some(admission) = &self.admission {
+                    admission
+                        .pointer
+                        .lock()
+                        .expect("pointer presentation lock")
+                        .reactivating = true;
+                }
                 // A resize interrupts the old batch. A full image after
                 // reactivation restores every pixel, including all letterbox bars.
                 self.pending.clear();
@@ -268,7 +279,13 @@ impl RdpServerDisplayUpdates for Updates {
                 let frame = self.frames.borrow_and_update().clone();
                 let viewport = Viewport::new((frame.width, frame.height), self.size)
                     .expect("validated display size");
-                *self.viewport.lock().expect("viewport lock") = viewport;
+                {
+                    let _pointer = self
+                        .admission
+                        .as_ref()
+                        .map(|a| a.pointer.lock().expect("pointer presentation lock"));
+                    *self.viewport.lock().expect("viewport lock") = viewport;
+                }
                 self.pending = self.renderer.render(frame, viewport).into();
                 continue;
             }
@@ -284,6 +301,21 @@ impl RdpServerDisplayUpdates for Updates {
         }
     }
 }
+#[derive(Default)]
+struct PointerPresentation {
+    reactivating: bool,
+    held: u8,
+}
+
+fn pointer_button_mask(button: MouseButton) -> u8 {
+    match button {
+        MouseButton::Left => 1,
+        MouseButton::Middle => 2,
+        MouseButton::Right => 4,
+        _ => 0,
+    }
+}
+
 // The pinned IronRDP callback runs after credential validation and before
 // buffered input is dispatched. Claim the desktop synchronously in that hook:
 // cancelling a losing future later is too late to prevent input leakage.
@@ -291,6 +323,7 @@ struct Admission {
     active: Arc<AtomicBool>,
     admitted: AtomicBool,
     presentation_ready: AtomicBool,
+    pointer: Mutex<PointerPresentation>,
     resolved: Notify,
 }
 impl Admission {
@@ -299,6 +332,7 @@ impl Admission {
             active,
             admitted: AtomicBool::new(false),
             presentation_ready: AtomicBool::new(false),
+            pointer: Mutex::new(PointerPresentation::default()),
             resolved: Notify::new(),
         }
     }
@@ -349,7 +383,56 @@ impl RdpServerInputHandler for AdmittedInput {
         }
     }
     fn mouse(&mut self, event: MouseEvent) {
-        if self.admission.accepts_input() {
+        let mut pointer = self
+            .admission
+            .pointer
+            .lock()
+            .expect("pointer presentation lock");
+        if !self.admission.accepts_input() {
+            return;
+        }
+        let (button, pressed) = match &event {
+            MouseEvent::Button {
+                button, pressed, ..
+            }
+            | MouseEvent::ButtonRel {
+                button, pressed, ..
+            } => (*button, *pressed),
+            _ => {
+                if !pointer.reactivating {
+                    self.handler.mouse(event);
+                }
+                return;
+            }
+        };
+        let bit = pointer_button_mask(button);
+        if bit == 0 {
+            return;
+        }
+        if pressed {
+            if !pointer.reactivating {
+                pointer.held |= bit;
+                self.handler.mouse(event);
+            }
+            return;
+        }
+        // A discarded press cannot create a release (and an implicit pointer
+        // move) after the new canvas becomes active. A button that is already
+        // held must still be released, even through the reactivation backlog.
+        if pointer.held & bit == 0 {
+            return;
+        }
+        pointer.held &= !bit;
+        if pointer.reactivating {
+            // Preserve the last accepted pointer position through the old
+            // viewport, rather than interpreting coordinates from the backlog.
+            self.handler.mouse(MouseEvent::ButtonRel {
+                x: 0,
+                y: 0,
+                button,
+                pressed: false,
+            });
+        } else {
             self.handler.mouse(event);
         }
     }
@@ -984,6 +1067,101 @@ mod tests {
                 down: false,
                 keysym: 97
             })
+        ));
+    }
+
+    #[tokio::test]
+    async fn stale_reactivation_mouse_edges_cannot_move_or_leave_held_buttons() {
+        use ironrdp_server::MouseButton;
+        let (_frames, receiver) = watch::channel(snapshot(800, 600));
+        let mut display = Display::new(receiver, Resolution::Auto);
+        let admission = Arc::new(Admission::new(Arc::new(AtomicBool::new(false))));
+        display.admission = Some(admission.clone());
+        let (inputs, mut events) = mpsc::channel(16);
+        let mut handler = AdmittedInput {
+            admission: admission.clone(),
+            handler: Handler::new(inputs, Arc::new(Notify::new()), false, false)
+                .with_viewport(display.viewport.clone()),
+        };
+        admission.authenticate();
+        display
+            .request_initial_size(DesktopSize {
+                width: 400,
+                height: 300,
+            })
+            .await;
+        let mut updates = display.start_updates().unwrap();
+        let active = *display.viewport.lock().unwrap();
+        let point = active.map_input(123, 87);
+        let rdp_button = |button, pressed, x, y| MouseEvent::Button {
+            x,
+            y,
+            button,
+            pressed,
+        };
+        let check = |events: &mut mpsc::Receiver<Input>, expected_mask, expected_point| {
+            let Input::Pointer { mask, x, y } = events.try_recv().unwrap() else {
+                panic!("expected button edge")
+            };
+            assert_eq!((mask, (x, y)), (expected_mask, expected_point));
+        };
+        handler.mouse(rdp_button(MouseButton::Left, true, 123, 87));
+        check(&mut events, 1, point);
+        handler.mouse(rdp_button(MouseButton::Right, true, 123, 87));
+        check(&mut events, 5, point);
+
+        display.request_layout(layout(600, 450));
+        assert!(matches!(
+            updates.next_update().await.unwrap(),
+            Some(DisplayUpdate::Resize(DesktopSize {
+                width: 600,
+                height: 450
+            }))
+        ));
+        assert_eq!(
+            *display.viewport.lock().unwrap(),
+            active,
+            "Resize is a request, not accepted pointer geometry"
+        );
+
+        handler.mouse(MouseEvent::Move { x: 555, y: 444 });
+        handler.mouse(MouseEvent::RelMove { x: 1234, y: -80 });
+        handler.mouse(MouseEvent::VerticalScroll { value: 120 });
+        handler.mouse(rdp_button(MouseButton::Middle, true, 555, 444));
+        assert!(events.try_recv().is_err());
+        // IronRDP confirms new dimensions before replaying input buffered
+        // during activation, but it starts updates only *after* that replay.
+        display
+            .request_initial_size(DesktopSize {
+                width: 600,
+                height: 450,
+            })
+            .await;
+        handler.mouse(rdp_button(MouseButton::Left, false, 555, 444));
+        check(&mut events, 4, point);
+        handler.mouse(MouseEvent::ButtonRel {
+            x: 31,
+            y: 56,
+            button: MouseButton::Right,
+            pressed: false,
+        });
+        check(&mut events, 0, point);
+        assert!(events.try_recv().is_err());
+
+        let mut active_updates = display.start_updates().unwrap();
+        // An up for the skipped middle-button down must not warp the mouse.
+        handler.mouse(rdp_button(MouseButton::Middle, false, 555, 444));
+        assert!(events.try_recv().is_err());
+        let active = *display.viewport.lock().unwrap();
+        assert_eq!((active.canvas_width, active.canvas_height), (600, 450));
+        let point = active.map_input(599, 449);
+        handler.mouse(rdp_button(MouseButton::Left, true, 599, 449));
+        check(&mut events, 1, point);
+        handler.mouse(rdp_button(MouseButton::Left, false, 599, 449));
+        check(&mut events, 0, point);
+        assert!(matches!(
+            active_updates.next_update().await.unwrap(),
+            Some(DisplayUpdate::Bitmap(_))
         ));
     }
 

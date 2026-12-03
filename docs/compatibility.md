@@ -30,11 +30,19 @@ not change an auto client's canvas. Without a valid Bitmap confirmation,
 auto mode stops the session instead of guessing its dimensions. This also
 applies when a non-resizing client confirms its original size above the
 4096-pixel initial side limit instead of the server's capped offer: choose
-a client resolution at or below the limit and reconnect. A subsequent dynamic
-layout may exceed 4096 on one side within the regular side and area budgets.
+a client resolution at or below the limit and reconnect.
 
-Changing the canvas during a session still requires the client to send a
-single-monitor Display Control request. These settings control the RDP
+The bridge's regular canvas limits are 8,192 pixels per side and 16,777,216
+pixels total. A subsequent layout can exceed the initial 4,096-pixel side
+limit, but single-monitor dynamic resizing also has a separate
+[Display Control area limit](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpedisp/8989a211-984e-4ecc-80f3-60694fc4b476):
+the [pinned IronRDP server](https://github.com/Devolutions/IronRDP/blob/1f4dee6bb95366a35fe5d3fac308089626bab610/crates/ironrdp-server/src/server.rs#L943-L957)
+advertises 9,216,000 pixels (1 × 3,840 × 2,400). For example, a 5,000×300
+layout fits the advertised area, whereas a compliant client cannot request
+5,120×2,880 unchanged even though that fits the bridge's regular canvas limits.
+
+Changing the canvas during a session requires a client that sends
+single-monitor Display Control requests. These settings affect the RDP
 presentation, not the Mac's physical resolution. The loopback FreeRDP fixture
 checks a 400×300 non-resizing client against a 640×400 source; it is not a
 physical iPad test.

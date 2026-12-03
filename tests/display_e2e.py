@@ -278,7 +278,7 @@ def scenario(client: str, mode: str, root: Path, codec: str, resize_probe: Path)
                   "scaled source edge did not restore")
             stop(viewer)
             time.sleep(0.5)
-            with (root / "viewer-reconnect.log").open("w") as output:
+            with (root / f"viewer-reconnect-{mode}.log").open("w") as output:
                 viewer = subprocess.Popen(common, env=env, stdout=output, stderr=subprocess.STDOUT)
             processes.append(viewer)
             until(lambda: subprocess.run(["xdotool", "search", "--onlyvisible", "--pid", str(viewer.pid)],
