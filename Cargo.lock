@@ -1835,6 +1835,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "ironrdp-egfx"
+version = "0.3.0"
+source = "git+https://github.com/Devolutions/IronRDP?rev=8e76c3168da578826d8fd707503655ea16bd3392#8e76c3168da578826d8fd707503655ea16bd3392"
+dependencies = [
+ "bit_field",
+ "bitflags 2.13.2",
+ "ironrdp-core",
+ "ironrdp-dvc",
+ "ironrdp-graphics",
+ "ironrdp-pdu",
+ "tracing",
+]
+
+[[package]]
 name = "ironrdp-error"
 version = "0.2.0"
 source = "git+https://github.com/Devolutions/IronRDP?rev=8e76c3168da578826d8fd707503655ea16bd3392#8e76c3168da578826d8fd707503655ea16bd3392"
@@ -3220,6 +3234,9 @@ dependencies = [
  "directories",
  "flate2",
  "getrandom 0.4.3",
+ "ironrdp-core",
+ "ironrdp-dvc",
+ "ironrdp-egfx",
  "ironrdp-server",
  "md-5 0.11.0",
  "num-bigint 0.5.1",
