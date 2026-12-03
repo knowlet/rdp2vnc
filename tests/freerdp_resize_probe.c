@@ -6,8 +6,13 @@
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>
+/* FreeRDP 3.33's public headers refer to their own deprecated declarations.
+ * Keep -Werror active for this observer, including its own use of APIs. */
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
 #include <freerdp/freerdp.h>
 #include <freerdp/settings.h>
+#pragma GCC diagnostic pop
 #include <stdio.h>
 
 BOOL freerdp_connect(freerdp *instance)
