@@ -1186,10 +1186,8 @@ mod tests {
             })
             .await;
         let mut updates = display.start_updates().unwrap();
-        assert!(matches!(
-            updates.next_update().await.unwrap(),
-            Some(DisplayUpdate::Bitmap(_))
-        ));
+        // Drain the initial full refresh, which is intentionally split into bands.
+        next_canvas(&mut *updates, 400, 300).await;
         for (button, mask) in [(MouseButton::Left, 1), (MouseButton::Right, 5)] {
             handler.mouse(MouseEvent::Button {
                 x: 4,
@@ -1206,10 +1204,8 @@ mod tests {
         // New source geometry fits the same active RDP canvas. The old x=4
         // cannot be represented in that viewport; no pointer event has used it.
         frames.send_replace(snapshot(4000, 300));
-        assert!(matches!(
-            updates.next_update().await.unwrap(),
-            Some(DisplayUpdate::Bitmap(_))
-        ));
+        // A source geometry change forces another full refresh in the same canvas.
+        next_canvas(&mut *updates, 400, 300).await;
         assert_eq!(display.viewport.lock().unwrap().source_width, 4000);
         display.request_layout(layout(600, 450));
         assert!(matches!(
