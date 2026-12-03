@@ -1,10 +1,10 @@
-use crate::{framebuffer::Frame, input::Handler, rfb::Input};
+use crate::{cursor::Cursor, framebuffer::Frame, input::Handler, rfb::Input};
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use ironrdp_server::{
     BitmapUpdate, ConnectionHandler, ConnectionInfo, Credentials, DesktopSize, DisplayUpdate,
-    KeyboardEvent, MouseEvent, PixelFormat, RdpServer, RdpServerDisplay, RdpServerDisplayUpdates,
-    RdpServerInputHandler, ServerError, ServerErrorExt, ServerResult,
+    KeyboardEvent, MouseEvent, PixelFormat, RGBAPointer, RdpServer, RdpServerDisplay,
+    RdpServerDisplayUpdates, RdpServerInputHandler, ServerError, ServerErrorExt, ServerResult,
 };
 use std::{
     future::{Future, poll_fn},
@@ -26,13 +26,18 @@ use tokio_rustls::TlsAcceptor;
 
 struct Display {
     frames: watch::Receiver<Arc<Frame>>,
+    cursors: watch::Receiver<Option<Arc<Cursor>>>,
     negotiated_size: Arc<Mutex<Option<(u16, u16)>>>,
     admission: Option<Arc<Admission>>,
 }
 impl Display {
-    fn new(frames: watch::Receiver<Arc<Frame>>) -> Self {
+    fn new(
+        frames: watch::Receiver<Arc<Frame>>,
+        cursors: watch::Receiver<Option<Arc<Cursor>>>,
+    ) -> Self {
         Self {
             frames,
+            cursors,
             negotiated_size: Arc::new(Mutex::new(None)),
             admission: None,
         }
@@ -47,7 +52,9 @@ impl Display {
 }
 struct Updates {
     frames: watch::Receiver<Arc<Frame>>,
+    cursors: watch::Receiver<Option<Arc<Cursor>>>,
     first: bool,
+    replay_cursor: bool,
     size: (u16, u16),
     negotiated_size: Arc<Mutex<Option<(u16, u16)>>>,
     pending: Option<Arc<Frame>>,
@@ -70,7 +77,9 @@ impl RdpServerDisplay for Display {
         }
         Ok(Box::new(Updates {
             frames: self.frames.clone(),
+            cursors: self.cursors.clone(),
             first: true,
+            replay_cursor: true,
             size: self.dimensions(),
             negotiated_size: self.negotiated_size.clone(),
             pending: None,
@@ -97,16 +106,70 @@ fn bitmap(frame: Arc<Frame>) -> DisplayUpdate {
         stride: NonZeroUsize::new(usize::from(frame.width) * 4).expect("validated stride"),
     })
 }
+fn pointer(cursor: &Cursor) -> DisplayUpdate {
+    match cursor {
+        // A system HidePointer would bypass the negotiated New Pointer gate.
+        // Use a transparent New Pointer so an unsupported client keeps its
+        // default pointer instead of hiding it without a way to restore it.
+        Cursor::Hidden => DisplayUpdate::RGBAPointer(RGBAPointer {
+            cache_index: 0,
+            width: 1,
+            height: 1,
+            hot_x: 0,
+            hot_y: 0,
+            data: vec![0; 4],
+        }),
+        Cursor::Shape {
+            width,
+            height,
+            hot_x,
+            hot_y,
+            bgra,
+        } => DisplayUpdate::RGBAPointer(RGBAPointer {
+            cache_index: 0,
+            width: *width,
+            height: *height,
+            hot_x: *hot_x,
+            hot_y: *hot_y,
+            data: bgra.clone(),
+        }),
+    }
+}
+
 #[async_trait]
 impl RdpServerDisplayUpdates for Updates {
     async fn next_update(&mut self) -> ServerResult<Option<DisplayUpdate>> {
         if let Some(frame) = self.pending.take() {
             return Ok(Some(bitmap(frame)));
         }
-        if !self.first && self.frames.changed().await.is_err() {
-            return Ok(None);
+        if self.first {
+            self.first = false;
+        } else {
+            if self.replay_cursor {
+                self.replay_cursor = false;
+                if let Some(cursor) = self.cursors.borrow_and_update().as_deref() {
+                    return Ok(Some(pointer(cursor)));
+                }
+            }
+            loop {
+                tokio::select! {
+                    changed = self.frames.changed() => {
+                        if changed.is_err() {
+                            return Ok(None);
+                        }
+                        break;
+                    }
+                    changed = self.cursors.changed() => {
+                        if changed.is_err() {
+                            return Ok(None);
+                        }
+                        if let Some(cursor) = self.cursors.borrow_and_update().as_deref() {
+                            return Ok(Some(pointer(cursor)));
+                        }
+                    }
+                }
+            }
         }
-        self.first = false;
         let frame = self.frames.borrow_and_update().clone();
         let size = (frame.width, frame.height);
         if size != self.size {
@@ -193,11 +256,12 @@ async fn serve(
     stream: TcpStream,
     settings: &Settings,
     frames: watch::Receiver<Arc<Frame>>,
+    cursors: watch::Receiver<Option<Arc<Cursor>>>,
     inputs: mpsc::Sender<Input>,
     fatal: Arc<Notify>,
     admission: Arc<Admission>,
 ) -> Result<()> {
-    let mut display = Display::new(frames);
+    let mut display = Display::new(frames, cursors);
     display.admission = Some(admission.clone());
     let mut server = RdpServer::builder()
         .with_addr(settings.listen)
@@ -255,6 +319,7 @@ pub async fn run(
     listener: TcpListener,
     settings: Settings,
     frames: watch::Receiver<Arc<Frame>>,
+    cursors: watch::Receiver<Option<Arc<Cursor>>>,
     inputs: mpsc::Sender<Input>,
     fatal: Arc<Notify>,
 ) -> Result<()> {
@@ -281,7 +346,7 @@ pub async fn run(
                 stream.set_nodelay(true)?;
                 tracing::info!(%peer,"RDP client connected; authenticating");
                 let admission = Arc::new(Admission::new(active.clone()));
-                let connection = serve(stream, &settings, frames.clone(), inputs.clone(), fatal.clone(), admission.clone());
+                let connection = serve(stream, &settings, frames.clone(), cursors.clone(), inputs.clone(), fatal.clone(), admission.clone());
                 connections.push(Box::pin(async move {
                     (peer, connection.await, admission)
                 }));
@@ -294,11 +359,56 @@ pub async fn run(
 mod tests {
     use super::*;
     #[tokio::test]
+    async fn cursor_updates_and_replay_are_independent_of_desktop_pixels() {
+        let (_frames, frame_rx) = watch::channel(Arc::new(Frame::new(64, 64).unwrap()));
+        let (cursors, cursor_rx) = watch::channel(None);
+        let mut display = Display::new(frame_rx, cursor_rx);
+        let mut updates = display.updates().await.unwrap();
+        assert!(matches!(
+            updates.next_update().await.unwrap(),
+            Some(DisplayUpdate::Bitmap(_))
+        ));
+        let shape = Arc::new(Cursor::Shape {
+            width: 1,
+            height: 1,
+            hot_x: 0,
+            hot_y: 0,
+            bgra: vec![3, 2, 1, 255],
+        });
+        cursors.send_replace(Some(shape.clone()));
+        let Some(DisplayUpdate::RGBAPointer(first)) = updates.next_update().await.unwrap() else {
+            panic!("cursor change should not require a frame");
+        };
+        assert_eq!(first.data, [3, 2, 1, 255]);
+        let mut reconnect = display.updates().await.unwrap();
+        assert!(matches!(
+            reconnect.next_update().await.unwrap(),
+            Some(DisplayUpdate::Bitmap(_))
+        ));
+        assert!(matches!(
+            reconnect.next_update().await.unwrap(),
+            Some(DisplayUpdate::RGBAPointer(_))
+        ));
+        cursors.send_replace(Some(Arc::new(Cursor::Hidden)));
+        let Some(DisplayUpdate::RGBAPointer(hidden)) = updates.next_update().await.unwrap() else {
+            panic!("hidden cursor must use the same negotiated update as visible cursors");
+        };
+        assert_eq!((hidden.width, hidden.height), (1, 1));
+        assert_eq!(hidden.data, [0; 4]);
+        cursors.send_replace(Some(shape));
+        assert!(matches!(
+            updates.next_update().await.unwrap(),
+            Some(DisplayUpdate::RGBAPointer(_))
+        ));
+    }
+
+    #[tokio::test]
     async fn a_late_rdp_client_receives_a_complete_snapshot() {
         let mut frame = Frame::new(3840, 2160).unwrap();
         frame.pixels[0] = 42;
         let (_tx, rx) = watch::channel(Arc::new(frame));
-        let mut display = Display::new(rx);
+        let (_cursor_tx, cursor_rx) = watch::channel(None);
+        let mut display = Display::new(rx, cursor_rx);
         let mut updates = display.updates().await.unwrap();
         let Some(DisplayUpdate::Bitmap(update)) = updates.next_update().await.unwrap() else {
             panic!("no snapshot")
@@ -310,7 +420,8 @@ mod tests {
     #[tokio::test]
     async fn resize_precedes_pixels() {
         let (tx, rx) = watch::channel(Arc::new(Frame::new(640, 480).unwrap()));
-        let mut display = Display::new(rx);
+        let (_cursor_tx, cursor_rx) = watch::channel(None);
+        let mut display = Display::new(rx, cursor_rx);
         let mut updates = display.updates().await.unwrap();
         updates.next_update().await.unwrap();
         tx.send_replace(Arc::new(Frame::new(800, 600).unwrap()));
@@ -326,7 +437,8 @@ mod tests {
     #[tokio::test]
     async fn resize_during_negotiation_precedes_first_pixels() {
         let (tx, rx) = watch::channel(Arc::new(Frame::new(640, 480).unwrap()));
-        let mut display = Display::new(rx);
+        let (_cursor_tx, cursor_rx) = watch::channel(None);
+        let mut display = Display::new(rx, cursor_rx);
         assert_eq!(display.size().await.width, 640);
         tx.send_replace(Arc::new(Frame::new(800, 600).unwrap()));
         // Encoder setup must use the same dimensions as initial negotiation.
@@ -392,7 +504,8 @@ mod tests {
     #[tokio::test]
     async fn unsuccessful_contender_cannot_receive_framebuffer() {
         let (_tx, rx) = watch::channel(Arc::new(Frame::new(640, 480).unwrap()));
-        let mut display = Display::new(rx);
+        let (_cursor_tx, cursor_rx) = watch::channel(None);
+        let mut display = Display::new(rx, cursor_rx);
         let admission = Arc::new(Admission::new(Arc::new(AtomicBool::new(true))));
         display.admission = Some(admission.clone());
         assert!(display.updates().await.is_err());
@@ -484,7 +597,8 @@ mod resource_tests {
             let admission = Admission::new(active.clone());
             admission.authenticate();
             assert!(admission.admitted.load(Ordering::Acquire));
-            let mut display = Display::new(receiver.clone());
+            let (_cursor_tx, cursor_rx) = watch::channel(None);
+            let mut display = Display::new(receiver.clone(), cursor_rx);
             let mut updates = display.updates().await.unwrap();
             let old = Arc::downgrade(&frames.borrow());
             let expected_pixel = frames.borrow().pixels[0];
