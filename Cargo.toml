@@ -8,7 +8,7 @@ description = "A minimal, secure-by-default RDP-to-VNC CLI bridge"
 repository = "https://github.com/knowlet/rdp2vnc"
 
 [features]
-experimental-egfx = ["dep:ironrdp-egfx"]
+experimental-egfx = ["dep:ironrdp-egfx", "dep:ironrdp-dvc", "dep:ironrdp-svc", "ironrdp-server/egfx"]
 
 [dependencies]
 anyhow = "1"
@@ -21,7 +21,9 @@ des = { version = "0.9", features = ["zeroize"] }
 directories = "6"
 flate2 = "1"
 getrandom = "0.4"
+ironrdp-dvc = { git = "https://github.com/Devolutions/IronRDP", rev = "8e76c3168da578826d8fd707503655ea16bd3392", optional = true }
 ironrdp-egfx = { git = "https://github.com/Devolutions/IronRDP", rev = "8e76c3168da578826d8fd707503655ea16bd3392", default-features = false, optional = true }
+ironrdp-svc = { git = "https://github.com/Devolutions/IronRDP", rev = "8e76c3168da578826d8fd707503655ea16bd3392", optional = true }
 ironrdp-server = { git = "https://github.com/Devolutions/IronRDP", rev = "8e76c3168da578826d8fd707503655ea16bd3392", default-features = false, features = ["helper"] }
 md-5 = "0.11"
 num-bigint = "0.5"
@@ -38,8 +40,15 @@ webpki-roots = "1"
 zeroize = "1"
 
 [dev-dependencies]
+ironrdp-graphics = { git = "https://github.com/Devolutions/IronRDP", rev = "8e76c3168da578826d8fd707503655ea16bd3392" }
+ironrdp-async = { git = "https://github.com/Devolutions/IronRDP", rev = "8e76c3168da578826d8fd707503655ea16bd3392" }
+ironrdp-connector = { git = "https://github.com/Devolutions/IronRDP", rev = "8e76c3168da578826d8fd707503655ea16bd3392" }
+ironrdp-pdu = { git = "https://github.com/Devolutions/IronRDP", rev = "8e76c3168da578826d8fd707503655ea16bd3392" }
+ironrdp-rdpeudp-tokio = { git = "https://github.com/Devolutions/IronRDP", rev = "8e76c3168da578826d8fd707503655ea16bd3392" }
+ironrdp-session = { git = "https://github.com/Devolutions/IronRDP", rev = "8e76c3168da578826d8fd707503655ea16bd3392" }
+ironrdp-tokio = { git = "https://github.com/Devolutions/IronRDP", rev = "8e76c3168da578826d8fd707503655ea16bd3392" }
+ironrdp-tls = { git = "https://github.com/Devolutions/IronRDP", rev = "8e76c3168da578826d8fd707503655ea16bd3392" }
 ironrdp-core = { git = "https://github.com/Devolutions/IronRDP", rev = "8e76c3168da578826d8fd707503655ea16bd3392" }
-ironrdp-dvc = { git = "https://github.com/Devolutions/IronRDP", rev = "8e76c3168da578826d8fd707503655ea16bd3392" }
 tempfile = "3"
 
 [profile.release]

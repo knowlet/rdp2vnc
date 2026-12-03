@@ -1,3 +1,5 @@
+#[cfg(all(test, feature = "experimental-egfx"))]
+use crate::egfx_session::{Graphics, Next, Output};
 use crate::{framebuffer::Frame, input::Handler, rfb::Input};
 use anyhow::{Context, Result};
 use async_trait::async_trait;
@@ -28,6 +30,10 @@ struct Display {
     frames: watch::Receiver<Arc<Frame>>,
     negotiated_size: Arc<Mutex<Option<(u16, u16)>>>,
     admission: Option<Arc<Admission>>,
+    #[cfg(all(test, feature = "experimental-egfx"))]
+    graphics: Option<Graphics>,
+    #[cfg(all(test, feature = "experimental-egfx"))]
+    graphics_sender: Arc<Mutex<Option<mpsc::UnboundedSender<ironrdp_server::ServerEvent>>>>,
 }
 impl Display {
     fn new(frames: watch::Receiver<Arc<Frame>>) -> Self {
@@ -35,6 +41,10 @@ impl Display {
             frames,
             negotiated_size: Arc::new(Mutex::new(None)),
             admission: None,
+            #[cfg(all(test, feature = "experimental-egfx"))]
+            graphics: None,
+            #[cfg(all(test, feature = "experimental-egfx"))]
+            graphics_sender: Arc::new(Mutex::new(None)),
         }
     }
     fn dimensions(&self) -> (u16, u16) {
@@ -51,6 +61,8 @@ struct Updates {
     size: (u16, u16),
     negotiated_size: Arc<Mutex<Option<(u16, u16)>>>,
     pending: Option<Arc<Frame>>,
+    #[cfg(all(test, feature = "experimental-egfx"))]
+    graphics: Option<(Graphics, Output)>,
 }
 #[async_trait]
 impl RdpServerDisplay for Display {
@@ -74,6 +86,20 @@ impl RdpServerDisplay for Display {
             size: self.dimensions(),
             negotiated_size: self.negotiated_size.clone(),
             pending: None,
+            #[cfg(all(test, feature = "experimental-egfx"))]
+            graphics: self.graphics.as_ref().map(|g| {
+                (
+                    g.clone(),
+                    Graphics::output(
+                        self.graphics_sender
+                            .lock()
+                            .expect("graphics sender")
+                            .as_ref()
+                            .expect("graphics initialized before handshake")
+                            .clone(),
+                    ),
+                )
+            }),
         }))
     }
 }
@@ -100,10 +126,36 @@ fn bitmap(frame: Arc<Frame>) -> DisplayUpdate {
 #[async_trait]
 impl RdpServerDisplayUpdates for Updates {
     async fn next_update(&mut self) -> ServerResult<Option<DisplayUpdate>> {
+        #[cfg(all(test, feature = "experimental-egfx"))]
+        if let Some((graphics, output)) = &mut self.graphics {
+            let mut watch_ready = self.first || self.pending.is_some();
+            loop {
+                match graphics.drive(&mut self.frames, output).await? {
+                    Next::Legacy => {}
+                    Next::End => return Ok(None),
+                }
+                if watch_ready {
+                    break;
+                }
+                tokio::select! {
+                    _ = graphics.ready() => {},
+                    result = self.frames.changed() => {
+                        if result.is_err() { return Ok(None); }
+                        watch_ready = true;
+                    }
+                }
+                // Re-evaluate readiness before returning a bitmap, including
+                // when a frame and channel capability arrive at the same time.
+            }
+        }
         if let Some(frame) = self.pending.take() {
             return Ok(Some(bitmap(frame)));
         }
-        if !self.first && self.frames.changed().await.is_err() {
+        #[cfg(all(test, feature = "experimental-egfx"))]
+        let experiment = self.graphics.is_some();
+        #[cfg(not(all(test, feature = "experimental-egfx")))]
+        let experiment = false;
+        if !experiment && !self.first && self.frames.changed().await.is_err() {
             return Ok(None);
         }
         self.first = false;
@@ -187,6 +239,8 @@ pub struct Settings {
     pub credentials: Credentials,
     pub read_only: bool,
     pub mac: bool,
+    #[cfg(all(test, feature = "experimental-egfx"))]
+    pub(crate) loopback_udp_fixture: bool,
 }
 
 async fn serve(
@@ -199,7 +253,24 @@ async fn serve(
 ) -> Result<()> {
     let mut display = Display::new(frames);
     display.admission = Some(admission.clone());
-    let mut server = RdpServer::builder()
+    #[cfg(all(test, feature = "experimental-egfx"))]
+    let (fixture, graphics_sender, local_addr) = if settings.loopback_udp_fixture {
+        let addr = stream.local_addr()?;
+        anyhow::ensure!(
+            addr.ip().is_loopback(),
+            "UDP fixture may bind loopback only"
+        );
+        let (graphics, factory) = Graphics::new();
+        display.graphics = Some(graphics);
+        (
+            Some(Box::new(factory) as Box<dyn ironrdp_server::GfxServerFactory>),
+            Some(display.graphics_sender.clone()),
+            Some(addr),
+        )
+    } else {
+        (None, None, None)
+    };
+    let builder = RdpServer::builder()
         .with_addr(settings.listen)
         .with_hybrid(settings.tls.clone(), settings.public_key.clone())
         .with_input_handler(AdmittedInput {
@@ -207,8 +278,19 @@ async fn serve(
             handler: Handler::new(inputs, fatal, settings.read_only, settings.mac),
         })
         .with_display_handler(display)
-        .with_connection_handler(Some(Box::new(Lifecycle(admission.clone()))))
-        .build();
+        .with_connection_handler(Some(Box::new(Lifecycle(admission.clone()))));
+    #[cfg(all(test, feature = "experimental-egfx"))]
+    let builder = if let Some(addr) = local_addr {
+        builder.with_gfx_factory(fixture).with_udp_transport(addr)
+    } else {
+        builder
+    };
+    let mut server = builder.build();
+    #[cfg(all(test, feature = "experimental-egfx"))]
+    if let Some(tx) = graphics_sender {
+        server.set_connection_local_addr(local_addr);
+        *tx.lock().expect("graphics sender") = Some(server.event_sender().clone());
+    }
     server.set_credentials(Some(settings.credentials.clone()));
     // No legacy security, no TLS-only fallback, and no automatic-reconnect
     // cookie that could bypass credential validation.
@@ -512,3 +594,6 @@ mod resource_tests {
         assert_eq!(inputs.capacity(), 256);
     }
 }
+
+#[cfg(all(test, feature = "experimental-egfx"))]
+mod udp_fixture;
