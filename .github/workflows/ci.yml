@@ -84,7 +84,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends freerdp3-x11 xvfb xauth xdotool python3-pil
+          sudo apt-get install -y --no-install-recommends freerdp3-x11 freerdp3-dev pkg-config xvfb xauth xdotool python3-pil
       - name: Real FreeRDP loopback integration
         if: runner.os == 'Linux'
         run: xvfb-run -a -s '-screen 0 1024x768x24' /usr/bin/python3 tests/e2e_freerdp.py

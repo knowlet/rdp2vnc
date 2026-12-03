@@ -4,6 +4,7 @@
 Run under Xvfb with at least a 1280x1024 screen after cargo build --locked:
     xvfb-run -a -s '-screen 0 1280x1024x24' python3 tests/display_e2e.py
 
+The no-resize check also needs a C compiler, pkg-config and FreeRDP 3 headers.
 No real desktop is captured. All peers bind loopback; the disposable password
 and certificate bypass belong only to this fixture. Existing authentication and
 session-admission coverage remains in e2e_freerdp.py.
@@ -14,6 +15,7 @@ import argparse
 import os
 from pathlib import Path
 import queue
+import shlex
 import shutil
 import socket
 import struct
@@ -183,7 +185,17 @@ def click_maps_to(fixture: DisplayFixture, window: str, x: int, y: int,
           f"click {(x, y)} did not map to source {(expected_x, expected_y)}")
 
 
-def scenario(client: str, mode: str, root: Path, codec: str) -> None:
+def build_resize_probe(output: Path) -> None:
+    flags = shlex.split(subprocess.check_output(
+        ["pkg-config", "--cflags", "--libs", "freerdp3"], text=True))
+    subprocess.run([
+        "cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-shared", "-fPIC",
+        str(Path(__file__).with_name("freerdp_resize_probe.c")),
+        "-o", str(output), *flags, "-ldl",
+    ], check=True)
+
+
+def scenario(client: str, mode: str, root: Path, codec: str, resize_probe: Path) -> None:
     non_resizing = mode == "auto-no-resize"
     fixture = DisplayFixture()
     processes: list[subprocess.Popen] = []
@@ -192,10 +204,6 @@ def scenario(client: str, mode: str, root: Path, codec: str) -> None:
         port = reservation.getsockname()[1]
     env = dict(os.environ, XDG_DATA_HOME=str(root / "data"),
                RDP2VNC_RDP_PASSWORD="display-fixture-only-password")
-    if non_resizing:
-        # Check the negotiated Bitmap flag in addition to visible output. Merely
-        # omitting /dynamic-resolution does not clear that capability.
-        env["RUST_LOG"] = "rdp2vnc=info,ironrdp_server::server=debug"
     gateway_log = root / f"gateway-{mode}.log"
     viewer_log = root / f"viewer-{mode}.log"
     try:
@@ -219,16 +227,22 @@ def scenario(client: str, mode: str, root: Path, codec: str) -> None:
             common += ["+nsc", "-rfx", "-gfx"]
         elif codec == "rfx":
             common += ["+rfx", "-nsc", "-gfx"]
+        # Observe only the actual test client's resize setting; never turn on
+        # dependency debug logging in the gateway. Check both enabled and disabled
+        # requests so a missing or incorrect probe cannot satisfy the fixture.
+        viewer_env = dict(env, LD_PRELOAD=str(resize_probe)) if mode in ("auto", "auto-no-resize") else env
         with viewer_log.open("w") as output:
-            viewer = subprocess.Popen(common, env=env, stdout=output, stderr=subprocess.STDOUT)
+            viewer = subprocess.Popen(common, env=viewer_env, stdout=output, stderr=subprocess.STDOUT)
         processes.append(viewer)
         until(lambda: subprocess.run(["xdotool", "search", "--onlyvisible", "--pid", str(viewer.pid)],
                                      capture_output=True).returncode == 0, "FreeRDP window did not open")
         window = window_for(viewer)
         subprocess.run(["xdotool", "windowmove", window, "0", "0"], check=True)
+        if mode in ("auto", "auto-no-resize"):
+            expected = "requested=0 active=0" if non_resizing else "requested=1"
+            until(lambda: f"rdp2vnc-fixture: {expected}" in viewer_log.read_text(errors="replace"),
+                  f"FreeRDP did not establish a connection with the expected resize setting: {expected}")
         if non_resizing:
-            until(lambda: "Desktop resize is not supported by the client" in gateway_log.read_text(),
-                  "fixture client did not confirm desktopResizeFlag=0")
             until(lambda: assert_canvas(window, 400, 300, (0, 25, 400, 250)),
                   "non-resizing client did not receive its requested, letterboxed first frame")
             click_maps_to(fixture, window, 399, 274, 639, 399)
@@ -299,8 +313,11 @@ def main() -> None:
     client = shutil.which("xfreerdp3") or shutil.which("xfreerdp")
     assert client, "install freerdp3-x11"
     with tempfile.TemporaryDirectory(prefix="rdp2vnc-display-e2e-") as temporary:
+        root = Path(temporary)
+        resize_probe = root / "freerdp_resize_probe.so"
+        build_resize_probe(resize_probe)
         for mode in ("auto", "auto-no-resize", "native", "1024x768"):
-            scenario(client, mode, Path(temporary), args.codec)
+            scenario(client, mode, root, args.codec, resize_probe)
     print("PASS: initial client resolution; aspect ratio; dirty updates; pointer transform; "
           "dynamic orientation; source resize; reconnect; native and fixed resolution")
 
