@@ -1,5 +1,10 @@
 # Local framebuffer and resource measurements
 
+> Historical report for the October 2026 ownership optimization. Its branch
+> status, commands, and limitations describe that revision, not the current
+> implementation. The former `measure_bitmap_handoff` test has been replaced by
+> the production-renderer/encoder benchmark in [performance.md](performance.md).
+
 ## Scope and baseline
 
 Measured in an isolated Debian 13 x86-64 cloud workspace (AMD EPYC 7763,

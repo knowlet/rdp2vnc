@@ -1857,6 +1857,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "ironrdp-nscodec"
+version = "0.2.0"
+source = "git+https://github.com/Devolutions/IronRDP?rev=8e76c3168da578826d8fd707503655ea16bd3392#8e76c3168da578826d8fd707503655ea16bd3392"
+dependencies = [
+ "ironrdp-graphics",
+]
+
+[[package]]
 name = "ironrdp-pdu"
 version = "0.9.0"
 source = "git+https://github.com/Devolutions/IronRDP?rev=8e76c3168da578826d8fd707503655ea16bd3392#8e76c3168da578826d8fd707503655ea16bd3392"
@@ -1990,6 +1998,7 @@ dependencies = [
  "ironrdp-echo",
  "ironrdp-error",
  "ironrdp-graphics",
+ "ironrdp-nscodec",
  "ironrdp-pdu",
  "ironrdp-rdpdr",
  "ironrdp-rdpeai",
@@ -2005,6 +2014,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tracing",
+ "visibility",
  "x509-cert",
 ]
 
@@ -3220,6 +3230,8 @@ dependencies = [
  "directories",
  "flate2",
  "getrandom 0.4.3",
+ "ironrdp-displaycontrol",
+ "ironrdp-pdu",
  "ironrdp-server",
  "md-5 0.11.0",
  "num-bigint 0.5.1",
@@ -4524,6 +4536,17 @@ name = "version_check"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
+
+[[package]]
+name = "visibility"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d674d135b4a8c1d7e813e2f8d1c9a58308aee4a680323066025e53132218bd91"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
 
 [[package]]
 name = "vtparse"

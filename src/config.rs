@@ -1,6 +1,7 @@
 use crate::{input::Keymap, rfb::Auth, transport::Endpoint};
 use anyhow::{Context, Result, ensure};
 use clap::Parser;
+use rdp2vnc::viewport::Resolution;
 use std::{
     io::{IsTerminal, Read},
     net::SocketAddr,
@@ -69,8 +70,16 @@ pub struct Args {
     pub keymap: Keymap,
     #[arg(long)]
     pub read_only: bool,
+    /// RDP canvas: auto (client size/dynamic resize), native, or WIDTHxHEIGHT.
+    /// Scaling always preserves the VNC desktop's aspect ratio.
+    #[arg(long, default_value = "auto")]
+    pub resolution: Resolution,
+    /// Disable the NSCodec fallback on CPU-limited, high-bandwidth links.
+    /// RemoteFX and the existing bitmap/raw fallback remain available.
+    #[arg(long)]
+    pub no_nscodec: bool,
     /// Maximum requested VNC update frequency, not a guaranteed rendering frame rate.
-    #[arg(long,default_value_t=20,value_parser=clap::value_parser!(u16).range(1..=60))]
+    #[arg(long,default_value_t=60,value_parser=clap::value_parser!(u16).range(1..=60))]
     pub fps: u16,
     /// Test VNC authentication and report capabilities; do not start an RDP listener.
     #[arg(long)]
@@ -229,6 +238,8 @@ mod tests {
     fn defaults_do_not_compete_with_system_rdp() {
         let args = Args::try_parse_from(["rdp2vnc", "localhost"]).unwrap();
         assert_eq!(args.listen, "127.0.0.1:3390".parse().unwrap());
+        assert_eq!(args.resolution, Resolution::Auto);
+        assert_eq!(args.fps, 60);
         assert!(args.validate().is_ok());
     }
     #[test]
@@ -239,6 +250,12 @@ mod tests {
         assert!(Args::try_parse_from(["rdp2vnc", "localhost", "--password", "secret"]).is_err());
         assert!(Args::try_parse_from(["rdp2vnc", "localhost", "--fps", "0"]).is_err());
         assert!(Args::try_parse_from(["rdp2vnc", "localhost", "--cert", "only.pem"]).is_err());
+        for value in ["0x600", "8192x8192", "801x600", "800x0", "800x600x400"] {
+            assert!(Args::try_parse_from(["rdp2vnc", "localhost", "--resolution", value]).is_err());
+        }
+        let fixed =
+            Args::try_parse_from(["rdp2vnc", "localhost", "--resolution", "2048x1536"]).unwrap();
+        assert_eq!(fixed.resolution, Resolution::Fixed(2048, 1536));
     }
     #[test]
     fn password_files_preserve_spaces_and_trim_only_one_line_ending() {

@@ -3,7 +3,7 @@
 //! on a dedicated reader; cancellation of a partial message closes the wire.
 use crate::{
     auth,
-    framebuffer::Frame,
+    framebuffer::{Frame, Snapshot},
     transport::{BoxWire, Endpoint},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -380,13 +380,16 @@ impl Client {
 
     pub async fn run(
         self,
-        frames: watch::Sender<Arc<Frame>>,
+        frames: watch::Sender<Arc<Snapshot>>,
         inputs: mpsc::Receiver<Input>,
         fps: u16,
     ) -> Result<()> {
         ensure!((1..=60).contains(&fps), "fps must be 1..60");
         let (reader, writer) = tokio::io::split(self.stream);
         let (requests, request_rx) = mpsc::channel(1);
+        // Hextile/ZRLE headers contain many tiny reads. Buffer them rather than
+        // issuing a separate socket/SSH read for each primitive.
+        let reader = tokio::io::BufReader::with_capacity(256 * 1024, reader);
         let read = read_frames(reader, self.frame, frames, requests, fps);
         let write = write_inputs(writer, inputs, request_rx);
         tokio::pin!(read, write);
@@ -695,11 +698,13 @@ fn inflate(inflater: &mut flate2::Decompress, input: &[u8], limit: usize) -> Res
 async fn read_frames<R: AsyncRead + Unpin>(
     mut r: R,
     mut frame: Frame,
-    frames: watch::Sender<Arc<Frame>>,
+    frames: watch::Sender<Arc<Snapshot>>,
     requests: mpsc::Sender<(bool, u16, u16)>,
     fps: u16,
 ) -> Result<()> {
     let mut inflater = flate2::Decompress::new(true);
+    let period = Duration::from_secs_f64(1.0 / f64::from(fps));
+    let mut next_request = tokio::time::Instant::now() + period;
     loop {
         match r
             .read_u8()
@@ -766,13 +771,22 @@ async fn read_frames<R: AsyncRead + Unpin>(
                 }
                 ensure!(count != 65535 || last, "missing LastRect marker");
                 if count > 0 {
-                    frames.send_replace(Arc::new(frame.clone()));
+                    let snapshot = frame.snapshot();
+                    // A redundant server update must not wake the RDP encoder.
+                    // The snapshot remains complete when the watch reader skips
+                    // intermediate frames; only unchanged tile storage is shared.
+                    if !snapshot.same_pixels(&frames.borrow()) {
+                        frames.send_replace(Arc::new(snapshot));
+                    }
                 }
-                tokio::time::sleep(Duration::from_secs_f64(1.0 / f64::from(fps))).await;
+                // Cap request cadence, not response time + decode time + an
+                // unconditional frame delay. Slow responses need no extra wait.
+                tokio::time::sleep_until(next_request).await;
                 requests
                     .send((!resized, frame.width, frame.height))
                     .await
                     .context("VNC writer stopped")?;
+                next_request = tokio::time::Instant::now() + period;
             }
             1 => {
                 r.read_u8().await?;
@@ -954,7 +968,7 @@ mod tests {
             allow_insecure: false,
             ca: None,
         };
-        let client = Client::handshake(
+        let mut client = Client::handshake(
             Box::new(client),
             &"localhost".parse().unwrap(),
             true,
@@ -963,14 +977,14 @@ mod tests {
         .await
         .unwrap();
         assert!(client.apple);
-        let (tx, mut rx) = watch::channel(Arc::new(client.frame.clone()));
+        let (tx, mut rx) = watch::channel(Arc::new(client.frame.snapshot()));
         let (_input_tx, input_rx) = mpsc::channel(8);
         let task = tokio::spawn(client.run(tx, input_rx, 60));
         tokio::time::timeout(Duration::from_secs(2), rx.changed())
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(rx.borrow().pixels, [1, 2, 3, 0, 4, 5, 6, 0]);
+        assert_eq!(rx.borrow().to_pixels(), [1, 2, 3, 0, 4, 5, 6, 0]);
         server_task.await.unwrap();
         let _ = task.await;
     }

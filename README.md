@@ -48,6 +48,75 @@ Then on Windows:
 mstsc /v:127.0.0.1:3390
 ```
 
+## iPad, display size, and performance
+
+The default `--resolution auto` adopts the RDP client's requested canvas size
+and follows single-monitor Display Control resize requests, including window
+resizing or rotation when the client sends them. The VNC desktop is fitted
+inside that canvas **without stretching or cropping**. A different aspect
+ratio produces centered black bars; pointer coordinates are mapped back to the
+same source pixels. This also applies to the no-argument TUI.
+
+For a bridge running on the Mac, reachable over your private network:
+
+```sh
+target/release/rdp2vnc 127.0.0.1:5900 --username YOUR_MAC_ACCOUNT \
+  --listen YOUR_PRIVATE_IP:3390 --allow-remote
+```
+
+Use the release build. The RDP client still uses the separate gateway username
+and password printed by the program. Authentication selection remains automatic.
+
+To choose a predictable canvas, or reduce the amount of work on a slower link:
+
+```sh
+rdp2vnc 127.0.0.1:5900 --username YOUR_MAC_ACCOUNT --resolution 1536x1152
+```
+
+Available policies:
+
+| Setting | RDP display behavior |
+| --- | --- |
+| `--resolution auto` | Default; use the client canvas and accept dynamic single-monitor resize |
+| `--resolution 2048x1536` | Fixed canvas; fit the complete source image and preserve its aspect ratio |
+| `--resolution 1536x1152` | Smaller fixed canvas for less scaling/encoding/network work |
+| `--resolution native` | Original VNC pixel dimensions; follows source DesktopSize changes |
+
+For example, a 3024×1964 Mac desktop fitted into 2048×1536 is displayed as
+2048×1330 with a 103-pixel top/bottom border. If an RDP app does not send dynamic
+resize requests, choose a fixed canvas or change its display settings and
+reconnect. Initial automatic negotiation is capped at 4096 per dimension;
+fixed/native sizes and dynamic requests also obey the total 16-megapixel limit.
+The RDP Display Control channel can impose a smaller monitor-area limit.
+
+These settings adjust the **RDP presentation**, not the Mac's physical display
+mode or its macOS UI scaling. Standard ARD/RFB and Apple's High Performance
+virtual-display protocol are different capabilities.
+
+Updates retain immutable 64×64 source tiles, share unchanged storage, and render
+only changed regions. Identical updates do not wake the RDP encoder. Full-motion
+updates use a contiguous snapshot path; slow clients coalesce complete snapshots
+without losing earlier changes. Native resolution is pixel-exact; scaling uses
+nearest-neighbor sampling for predictable cost and may look less smooth than a
+filtered resizer. Black-bar pointer positions clamp to the picture edge, while
+button releases are preserved.
+
+The bridge negotiates RemoteFX or NSCodec when the client supports them, with
+the existing bitmap/raw fallback for other clients. NSCodec's confirmed color
+loss level is honored; chroma subsampling and dynamic fidelity are not
+advertised. This is not H.264/AV1 hardware video encoding.
+NSCodec trades more CPU time for smaller encoded payloads. On a fast local
+network with a CPU bottleneck, `--no-nscodec` disables that fallback while
+retaining RemoteFX and the existing bitmap/raw paths. Use the measured codec
+and workload, rather than a universal speedup claim, to choose this setting.
+
+`--fps` now defaults to 60 and caps VNC update requests. Backend response/decode
+time is included in that cadence rather than followed by an extra fixed sleep.
+It does not promise 60 rendered frames per second. See
+[reproducible performance measurements](docs/performance.md) for workload,
+codec, first-frame cost, and actual measured limits; a pixel-work reduction is
+not an end-to-end speed guarantee.
+
 Default RDP username: `rdp2vnc`. Use the separately supplied/generated gateway password, not the Mac password. On first use the self-signed RDP certificate is untrusted: verify the printed SHA-256 fingerprint before trusting it. For managed use, provide a trusted certificate with an appropriate hostname/IP SAN using `--cert` and `--key`.
 
 macOS Screen Sharing permissions, login-window behavior, sleep/headless behavior, and allowed authentication methods remain controlled by macOS. The implementation recognizes Apple's `RFB 003.889` banner and implements ARD security type 30; physical macOS/mstsc interoperability is a separate acceptance check, not implied by a successful Rust build.
@@ -108,7 +177,9 @@ TLS identities are generated once per user, reused, and never overwritten silent
 | --- | --- |
 | `--probe` | Authenticate to VNC and report its size/security without opening RDP |
 | `--read-only` | Block RDP keyboard and mouse forwarding |
-| `--fps 20` | Maximum VNC update-request frequency, not a promised frame rate |
+| `--fps 60` | Default maximum VNC update-request frequency, not a promised frame rate |
+| `--resolution auto` | Client canvas with dynamic resize; also accepts `native` or `WIDTHxHEIGHT` |
+| `--no-nscodec` | Disable the CPU-for-bandwidth NSCodec fallback; keep RemoteFX and bitmap/raw paths |
 | `--keymap auto\|pc\|mac` | US scan-code mapping; Mac Command/Option/Control distinctions |
 | `--auth auto\|vnc\|ard\|none` | Explicit authentication policy; auto never falls back to None |
 | `--rdp-file desktop.rdp` | Generate a password-free mstsc profile without overwriting a file |

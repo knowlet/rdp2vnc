@@ -1,5 +1,5 @@
 //! RDP scan-code/UTF-16 input to RFB X11 keysyms. No native input injection.
-use crate::rfb::Input;
+use crate::{rfb::Input, viewport::Viewport};
 use clap::ValueEnum;
 use ironrdp_server::{KeyboardEvent, MouseButton, MouseEvent, RdpServerInputHandler};
 use std::{
@@ -144,6 +144,7 @@ pub struct Handler {
     fatal: Arc<Notify>,
     read_only: bool,
     mac: bool,
+    viewport: Option<Arc<Mutex<Viewport>>>,
     pressed: BTreeMap<(u8, bool), u32>,
     pending_motion: Option<Weak<Mutex<(u16, u16)>>>,
     caps: bool,
@@ -163,6 +164,7 @@ impl Handler {
             fatal,
             read_only,
             mac,
+            viewport: None,
             pressed: BTreeMap::new(),
             pending_motion: None,
             caps: false,
@@ -175,6 +177,37 @@ impl Handler {
             vertical: 0,
             horizontal: 0,
         }
+    }
+    /// Keep pointer coordinates in client space, then map every emitted VNC
+    /// motion/button/scroll using the same live viewport as the display.
+    pub fn with_viewport(mut self, viewport: Arc<Mutex<Viewport>>) -> Self {
+        self.viewport = Some(viewport);
+        self
+    }
+    fn mapped_position(&self) -> (u16, u16) {
+        self.viewport.as_ref().map_or((self.x, self.y), |viewport| {
+            viewport
+                .lock()
+                .expect("viewport lock poisoned")
+                .map_input(self.x, self.y)
+        })
+    }
+    fn set_position(&mut self, x: u16, y: u16) {
+        (self.x, self.y) = if let Some(viewport) = &self.viewport {
+            let viewport = viewport.lock().expect("viewport lock poisoned");
+            (
+                x.min(viewport.canvas_width - 1),
+                y.min(viewport.canvas_height - 1),
+            )
+        } else {
+            (x, y)
+        };
+    }
+    fn relative_position(&mut self, x: i32, y: i32) {
+        self.set_position(
+            i32::from(self.x).saturating_add(x).clamp(0, 65535) as u16,
+            i32::from(self.y).saturating_add(y).clamp(0, 65535) as u16,
+        );
     }
     fn send(&mut self, event: Input) {
         // A key/button edge is an ordering barrier for motion coalescing.
@@ -210,13 +243,14 @@ impl Handler {
         if self.read_only {
             return;
         }
+        let mapped = self.mapped_position();
         if let Some(position) = self.pending_motion.as_ref().and_then(Weak::upgrade) {
-            *position.lock().expect("pointer position lock poisoned") = (self.x, self.y);
+            *position.lock().expect("pointer position lock poisoned") = mapped;
             return;
         }
         // At most one queued move per uninterrupted motion run. Critical edges
         // remain ordered; motion alone cannot exhaust the input queue.
-        let position = Arc::new(Mutex::new((self.x, self.y)));
+        let position = Arc::new(Mutex::new(mapped));
         self.pending_motion = Some(Arc::downgrade(&position));
         match self.tx.try_send(Input::PointerMove {
             mask: self.buttons,
@@ -227,11 +261,8 @@ impl Handler {
         }
     }
     fn send_pointer(&mut self, mask: u8) {
-        self.send(Input::Pointer {
-            mask,
-            x: self.x,
-            y: self.y,
-        });
+        let (x, y) = self.mapped_position();
+        self.send(Input::Pointer { mask, x, y });
     }
     fn button(&mut self, button: MouseButton, down: bool) {
         let bit = match button {
@@ -319,8 +350,7 @@ impl RdpServerInputHandler for Handler {
         }
         match event {
             MouseEvent::Move { x, y } => {
-                self.x = x;
-                self.y = y;
+                self.set_position(x, y);
                 self.move_pointer();
             }
             MouseEvent::Button {
@@ -329,8 +359,7 @@ impl RdpServerInputHandler for Handler {
                 button,
                 pressed,
             } => {
-                self.x = x;
-                self.y = y;
+                self.set_position(x, y);
                 self.button(button, pressed);
             }
             MouseEvent::ButtonRel {
@@ -339,8 +368,7 @@ impl RdpServerInputHandler for Handler {
                 button,
                 pressed,
             } => {
-                self.x = i32::from(self.x).saturating_add(x).clamp(0, 65535) as u16;
-                self.y = i32::from(self.y).saturating_add(y).clamp(0, 65535) as u16;
+                self.relative_position(x, y);
                 self.button(button, pressed);
             }
             MouseEvent::VerticalScroll { value } => self.scroll(i32::from(value), false),
@@ -350,8 +378,7 @@ impl RdpServerInputHandler for Handler {
                 self.scroll(y, false);
             }
             MouseEvent::RelMove { x, y } => {
-                self.x = i32::from(self.x).saturating_add(x).clamp(0, 65535) as u16;
-                self.y = i32::from(self.y).saturating_add(y).clamp(0, 65535) as u16;
+                self.relative_position(x, y);
                 self.move_pointer();
             }
             _ => {}
@@ -362,6 +389,83 @@ impl RdpServerInputHandler for Handler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn viewport_mapping_covers_coalesced_motion_buttons_and_scroll() {
+        let viewport = Arc::new(Mutex::new(Viewport::new((8, 4), (4, 4)).unwrap()));
+        let (tx, mut rx) = mpsc::channel(16);
+        let mut handler =
+            Handler::new(tx, Arc::new(Notify::new()), false, false).with_viewport(viewport);
+        handler.mouse(MouseEvent::Move { x: 1, y: 1 });
+        handler.mouse(MouseEvent::RelMove { x: 2, y: 1 });
+        assert_eq!(rx.len(), 1);
+        let Input::PointerMove { mask, position } = rx.try_recv().unwrap() else {
+            panic!("expected coalesced pointer motion");
+        };
+        assert_eq!(mask, 0);
+        assert_eq!(*position.lock().unwrap(), (7, 3));
+        handler.mouse(MouseEvent::Button {
+            x: 1,
+            y: 1,
+            button: MouseButton::Left,
+            pressed: true,
+        });
+        handler.mouse(MouseEvent::VerticalScroll { value: 120 });
+        for mask in [1, 9, 1] {
+            assert!(
+                matches!(rx.try_recv(), Ok(Input::Pointer { mask: actual, x: 2, y: 0 }) if actual == mask)
+            );
+        }
+        // Releasing in the upper black bar still releases the remote button.
+        handler.mouse(MouseEvent::Button {
+            x: 0,
+            y: 0,
+            button: MouseButton::Left,
+            pressed: false,
+        });
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Input::Pointer {
+                mask: 0,
+                x: 0,
+                y: 0
+            })
+        ));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn viewport_reconfiguration_updates_mapping_without_changing_client_space_deltas() {
+        let viewport = Arc::new(Mutex::new(Viewport::new((8, 4), (4, 4)).unwrap()));
+        let (tx, mut rx) = mpsc::channel(16);
+        let mut handler =
+            Handler::new(tx, Arc::new(Notify::new()), false, false).with_viewport(viewport.clone());
+        handler.mouse(MouseEvent::Move { x: 3, y: 2 });
+        drop(rx.try_recv().unwrap());
+        *viewport.lock().unwrap() = Viewport::new((16, 8), (4, 4)).unwrap();
+        handler.mouse(MouseEvent::ButtonRel {
+            x: 10,
+            y: 10,
+            button: MouseButton::Left,
+            pressed: true,
+        });
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Input::Pointer {
+                mask: 1,
+                x: 15,
+                y: 7
+            })
+        ));
+        handler.mouse(MouseEvent::RelMove { x: -1, y: -1 });
+        let Input::PointerMove { mask, position } = rx.try_recv().unwrap() else {
+            panic!("expected mapped relative motion");
+        };
+        assert_eq!(mask, 1);
+        // Client x moved 3 -> 2, which maps to source x=10. It did not move
+        // just one source pixel, nor remain stuck beyond the canvas boundary.
+        assert_eq!(*position.lock().unwrap(), (10, 7));
+    }
+
     #[test]
     fn down_arrow_is_not_up_arrow() {
         assert_eq!(

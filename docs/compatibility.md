@@ -10,10 +10,27 @@ Keep test existence, test execution, and physical-device validation separate. Th
 | Apple RFB version | Fragmented 3.889 banner fixture negotiates 3.8 | macOS releases, Screen Sharing vs Remote Management configuration |
 | Apple ARD security type 30 | DH/AES response is independently decrypted in a server-side test fixture | Login window, account authorization, Unicode usernames/passwords on a physical Mac |
 | RFB pixel encodings | Raw, CopyRect, Hextile, ZRLE, DesktopSize/LastRect; bounds/4K tests | TigerVNC/RealVNC/macOS real-server matrix and performance benchmarks |
+| RDP canvas and aspect ratio | Auto/client, fixed, native; centered aspect-preserving fit, mapped input; dynamic single-monitor resize and source resize fixtures | Physical iPad Windows App rotation/display preferences and Mac lock-screen/desktop transitions |
+| Incremental presentation | Immutable tiled snapshots, identical-update suppression, skipped-frame reconstruction, dense-motion fast path; exact renderer pixel tests | Physical device/network latency, sustained scrolling/video, and transport-specific throughput |
+| RDP compression | RemoteFX; NSCodec with confirmed client color-loss level; legacy bitmap/raw fallback | Record each client's actual negotiated codec and visual quality |
 | VNC transport | Strict OpenSSH; X509 VeNCrypt with trust roots and hostname verification; plaintext requires consent | Real SSH agent/Windows OpenSSH and private-CA deployment tests |
 | Input | US scan codes, Command/Option/Control, Unicode surrogate pairs, original key-release mapping | Mac IME, modifier shortcuts, keyboard layout variants, scroll behavior |
 | Reconnect | New RDP client gets complete current snapshot; VNC loss exits | Repeated physical-client disconnect/sleep/wake/load testing |
 | Chinese clipboard | Not implemented; ServerCutText is bounded/discarded | Future ExtendedClipboard <-> CLIPRDR implementation and loop prevention |
+
+## Automatic resolution compatibility
+
+`--resolution auto` requires the RDP client to enable desktop resizing in its
+Bitmap capability set (`desktop_resize_flag`). The pinned IronRDP version honors
+the initial client dimensions before capability processing, but skips the display
+handler's size callback when this flag is disabled. If the client requests a size
+different from the VNC desktop while disabling resizing, automatic mode can produce
+a negotiation mismatch.
+
+For clients that disable desktop resizing, use `--resolution native` or a fixed
+canvas such as `--resolution 1600x900`. Fixed canvases retain the source aspect
+ratio with black bars and do not require dynamic resize support. These settings
+control RDP presentation; they do not change the Mac's physical display resolution.
 
 ## Physical Mac + mstsc checklist
 
