@@ -424,14 +424,9 @@ impl RdpServerInputHandler for AdmittedInput {
         }
         pointer.held &= !bit;
         if pointer.reactivating {
-            // Preserve the last accepted pointer position through the old
-            // viewport, rather than interpreting coordinates from the backlog.
-            self.handler.mouse(MouseEvent::ButtonRel {
-                x: 0,
-                y: 0,
-                button,
-                pressed: false,
-            });
+            // The writer has the exact last source position. Even a zero
+            // delta could move it by quantizing through a changed viewport.
+            self.handler.release_pointer_in_place(bit);
         } else {
             self.handler.mouse(event);
         }
@@ -1138,14 +1133,20 @@ mod tests {
             })
             .await;
         handler.mouse(rdp_button(MouseButton::Left, false, 555, 444));
-        check(&mut events, 4, point);
+        assert!(matches!(
+            events.try_recv().unwrap(),
+            Input::PointerButtons { mask: 4 }
+        ));
         handler.mouse(MouseEvent::ButtonRel {
             x: 31,
             y: 56,
             button: MouseButton::Right,
             pressed: false,
         });
-        check(&mut events, 0, point);
+        assert!(matches!(
+            events.try_recv().unwrap(),
+            Input::PointerButtons { mask: 0 }
+        ));
         assert!(events.try_recv().is_err());
 
         let mut active_updates = display.start_updates().unwrap();
@@ -1163,6 +1164,94 @@ mod tests {
             active_updates.next_update().await.unwrap(),
             Some(DisplayUpdate::Bitmap(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn source_growth_then_reactivation_does_not_remap_a_held_button_release() {
+        let (frames, receiver) = watch::channel(snapshot(400, 300));
+        let mut display = Display::new(receiver, Resolution::Auto);
+        let admission = Arc::new(Admission::new(Arc::new(AtomicBool::new(false))));
+        display.admission = Some(admission.clone());
+        let (inputs, mut events) = mpsc::channel(16);
+        let mut handler = AdmittedInput {
+            admission: admission.clone(),
+            handler: Handler::new(inputs, Arc::new(Notify::new()), false, false)
+                .with_viewport(display.viewport.clone()),
+        };
+        admission.authenticate();
+        display
+            .request_initial_size(DesktopSize {
+                width: 400,
+                height: 300,
+            })
+            .await;
+        let mut updates = display.start_updates().unwrap();
+        assert!(matches!(
+            updates.next_update().await.unwrap(),
+            Some(DisplayUpdate::Bitmap(_))
+        ));
+        for (button, mask) in [(MouseButton::Left, 1), (MouseButton::Right, 5)] {
+            handler.mouse(MouseEvent::Button {
+                x: 4,
+                y: 90,
+                button,
+                pressed: true,
+            });
+            assert!(matches!(
+                events.try_recv().unwrap(),
+                Input::Pointer { mask: actual, x: 4, y: 90 } if actual == mask
+            ));
+        }
+
+        // New source geometry fits the same active RDP canvas. The old x=4
+        // cannot be represented in that viewport; no pointer event has used it.
+        frames.send_replace(snapshot(4000, 300));
+        assert!(matches!(
+            updates.next_update().await.unwrap(),
+            Some(DisplayUpdate::Bitmap(_))
+        ));
+        assert_eq!(display.viewport.lock().unwrap().source_width, 4000);
+        display.request_layout(layout(600, 450));
+        assert!(matches!(
+            updates.next_update().await.unwrap(),
+            Some(DisplayUpdate::Resize(_))
+        ));
+
+        handler.mouse(MouseEvent::Button {
+            x: 555,
+            y: 444,
+            button: MouseButton::Left,
+            pressed: false,
+        });
+        assert!(matches!(
+            events.try_recv().unwrap(),
+            Input::PointerButtons { mask: 4 }
+        ));
+        assert!(events.try_recv().is_err());
+
+        display
+            .request_initial_size(DesktopSize {
+                width: 600,
+                height: 450,
+            })
+            .await;
+        let _updates = display.start_updates().unwrap();
+        handler.mouse(MouseEvent::Button {
+            x: 599,
+            y: 449,
+            button: MouseButton::Right,
+            pressed: false,
+        });
+        // Outside reactivation a genuine release uses its own coordinates.
+        assert!(matches!(
+            events.try_recv().unwrap(),
+            Input::Pointer {
+                mask: 0,
+                x: 3999,
+                y: 299,
+            }
+        ));
+        assert!(events.try_recv().is_err());
     }
 
     #[tokio::test]

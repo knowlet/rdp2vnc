@@ -60,6 +60,10 @@ pub enum Input {
         mask: u8,
         position: Arc<Mutex<(u16, u16)>>,
     },
+    /// Update button state at the last position sent by the writer.
+    PointerButtons {
+        mask: u8,
+    },
     Reset,
 }
 
@@ -483,6 +487,9 @@ async fn write_inputs<W: AsyncWrite + Unpin>(
                     position = (x, y);
                     pointer(&mut writer, mask, x, y).await?;
                 }
+                Event::Input(Input::PointerButtons { mask }) => {
+                    pointer(&mut writer, mask, position.0, position.1).await?;
+                }
                 Event::Input(Input::Reset) => {
                     for keysym in std::mem::take(&mut pressed) {
                         key(&mut writer, false, keysym).await?;
@@ -889,6 +896,53 @@ mod tests {
         expected.extend_from_slice(&[5, 0, 0, 0, 0, 0]);
         expected.extend_from_slice(&[5, 0, 0, 0, 0, 0]);
         assert_eq!(wire, expected);
+    }
+
+    #[tokio::test]
+    async fn button_only_changes_use_the_last_sent_pointer_and_keep_keys_held() {
+        let (tx, rx) = mpsc::channel(16);
+        let (_request_tx, requests) = mpsc::channel(1);
+        for input in [
+            Input::Key {
+                down: true,
+                keysym: 97,
+            },
+            Input::Pointer {
+                mask: 5,
+                x: 4,
+                y: 90,
+            },
+            Input::PointerMove {
+                mask: 5,
+                position: Arc::new(Mutex::new((6, 92))),
+            },
+            Input::PointerButtons { mask: 4 },
+            Input::PointerButtons { mask: 0 },
+            Input::Key {
+                down: false,
+                keysym: 97,
+            },
+            Input::Pointer {
+                mask: 0,
+                x: 99,
+                y: 100,
+            },
+        ] {
+            tx.send(input).await.unwrap();
+        }
+        drop(tx);
+        let mut wire = Vec::new();
+        write_inputs(&mut wire, rx, requests).await.unwrap();
+        let expected: &[&[u8]] = &[
+            &[4, 1, 0, 0, 0, 0, 0, 97],
+            &[5, 5, 0, 4, 0, 90],
+            &[5, 5, 0, 6, 0, 92],
+            &[5, 4, 0, 6, 0, 92],
+            &[5, 0, 0, 6, 0, 92],
+            &[4, 0, 0, 0, 0, 0, 0, 97],
+            &[5, 0, 0, 99, 0, 100],
+        ];
+        assert_eq!(wire, expected.concat());
     }
 
     #[tokio::test]

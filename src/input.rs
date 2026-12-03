@@ -290,6 +290,16 @@ impl Handler {
         let (x, y) = self.mapped_position();
         self.send(Input::Pointer { mask, x, y });
     }
+    // Drop a held button without reading or changing the client-space anchor.
+    // Only the writer knows the source coordinate of the preceding wire event.
+    pub(crate) fn release_pointer_in_place(&mut self, bit: u8) {
+        if self.read_only || self.buttons & bit == 0 {
+            return;
+        }
+        self.buttons &= !bit;
+        self.send(Input::PointerButtons { mask: self.buttons });
+    }
+
     fn button(&mut self, button: MouseButton, down: bool) {
         let bit = match button {
             MouseButton::Left => 1,
