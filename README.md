@@ -122,6 +122,11 @@ RDP TLS 1.2/1.3 plus NLA/CredSSP, independent gateway credentials, bounded authe
 
 RFB 3.3/3.7/3.8, Apple's 3.889 version banner, classic VNC authentication, ARD authentication, explicit None authentication on a protected/acknowledged transport, X509 VeNCrypt 0.2, and system OpenSSH forwarding. Encodings: Raw, CopyRect, Hextile, ZRLE; DesktopSize and LastRect pseudo-encodings. Bounded dimensions/lengths, full-width 4K updates, overlap-safe CopyRect, coalesced snapshots, keyboard/mouse, and UTF-16 to Unicode keysym translation.
 
+VNC servers that send the standard Cursor update can supply pointer shape, visibility,
+and hot spot to compatible RDP clients. This does not synchronize a mouse moved on
+the VNC host. Clients that hide their pointer in direct-touch mode may still do so.
+macOS Screen Sharing and iPad Windows App acceptance is separate from protocol tests.
+
 **Not implemented:** clipboard synchronization (including Chinese copy/paste), file/audio/drive/USB redirection, multi-monitor topology, client-requested backend resolution changes, Tight/JPEG or H.264 codecs, Apple's high-performance screen-sharing protocol, VNC backend auto-reconnect, and non-US scan-code layouts. Unicode input support is not the same as an end-to-end guarantee for every Mac input method. Limits: 8192 pixels per side and 16,777,216 total pixels; 4K and 5K fit, 6K/8K desktops above that pixel budget are rejected explicitly.
 
 ## Development

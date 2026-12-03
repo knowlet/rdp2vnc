@@ -3,6 +3,7 @@
 //! on a dedicated reader; cancellation of a partial message closes the wire.
 use crate::{
     auth,
+    cursor::{self, Cursor, MAX_WIRE_CURSOR},
     framebuffer::Frame,
     transport::{BoxWire, Endpoint},
 };
@@ -26,7 +27,8 @@ use zeroize::Zeroizing;
 const MAX_TEXT: usize = 1024 * 1024;
 const MAX_COMPRESSED: usize = 32 * 1024 * 1024;
 const MAX_INFLATED: usize = 128 * 1024 * 1024;
-const ENCODINGS: [i32; 6] = [16, 5, 1, 0, -223, -224];
+const CURSOR_ENCODING: i32 = -239;
+const ENCODINGS: [i32; 7] = [16, 5, 1, 0, -223, -224, CURSOR_ENCODING];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Default)]
 pub enum Auth {
@@ -381,13 +383,14 @@ impl Client {
     pub async fn run(
         self,
         frames: watch::Sender<Arc<Frame>>,
+        cursors: watch::Sender<Option<Arc<Cursor>>>,
         inputs: mpsc::Receiver<Input>,
         fps: u16,
     ) -> Result<()> {
         ensure!((1..=60).contains(&fps), "fps must be 1..60");
         let (reader, writer) = tokio::io::split(self.stream);
         let (requests, request_rx) = mpsc::channel(1);
-        let read = read_frames(reader, self.frame, frames, requests, fps);
+        let read = read_frames(reader, self.frame, frames, cursors, requests, fps);
         let write = write_inputs(writer, inputs, request_rx);
         tokio::pin!(read, write);
         tokio::select! {result=&mut read=>result,result=&mut write=>result}
@@ -692,10 +695,37 @@ fn inflate(inflater: &mut flate2::Decompress, input: &[u8], limit: usize) -> Res
     }
 }
 
+async fn read_cursor<R: AsyncRead + Unpin>(
+    r: &mut R,
+    hot_x: u16,
+    hot_y: u16,
+    width: u16,
+    height: u16,
+) -> Result<Cursor> {
+    if width == 0 || height == 0 {
+        return Ok(Cursor::Hidden);
+    }
+    ensure!(
+        width <= MAX_WIRE_CURSOR && height <= MAX_WIRE_CURSOR,
+        "RFB cursor exceeds dimensions limit"
+    );
+    ensure!(
+        hot_x < width && hot_y < height,
+        "invalid RFB cursor hot spot"
+    );
+    let (w, h) = (usize::from(width), usize::from(height));
+    let mut pixels = vec![0; w * h * 4];
+    let mut mask = vec![0; w.div_ceil(8) * h];
+    r.read_exact(&mut pixels).await?;
+    r.read_exact(&mut mask).await?;
+    Ok(cursor::convert(width, height, hot_x, hot_y, &pixels, &mask))
+}
+
 async fn read_frames<R: AsyncRead + Unpin>(
     mut r: R,
     mut frame: Frame,
     frames: watch::Sender<Arc<Frame>>,
+    cursors: watch::Sender<Option<Arc<Cursor>>>,
     requests: mpsc::Sender<(bool, u16, u16)>,
     fps: u16,
 ) -> Result<()> {
@@ -715,6 +745,8 @@ async fn read_frames<R: AsyncRead + Unpin>(
                 );
                 let mut last = false;
                 let mut resized = false;
+                let mut pixels_changed = false;
+                let mut cursor = None;
                 for index in 0..count {
                     ensure!(index < 4096, "LastRect update exceeds rectangle budget");
                     let x = r.read_u16().await?;
@@ -722,7 +754,9 @@ async fn read_frames<R: AsyncRead + Unpin>(
                     let w = r.read_u16().await?;
                     let h = r.read_u16().await?;
                     let encoding = r.read_i32().await?;
+                    pixels_changed |= matches!(encoding, -223 | 0 | 1 | 5 | 16);
                     match encoding {
+                        CURSOR_ENCODING => cursor = Some(read_cursor(&mut r, x, y, w, h).await?),
                         -224 => {
                             last = true;
                             break;
@@ -765,8 +799,18 @@ async fn read_frames<R: AsyncRead + Unpin>(
                     }
                 }
                 ensure!(count != 65535 || last, "missing LastRect marker");
-                if count > 0 {
+                if pixels_changed {
                     frames.send_replace(Arc::new(frame.clone()));
+                }
+                if let Some(cursor) = cursor {
+                    cursors.send_if_modified(|current| {
+                        if current.as_deref() == Some(&cursor) {
+                            false
+                        } else {
+                            *current = Some(Arc::new(cursor));
+                            true
+                        }
+                    });
                 }
                 tokio::time::sleep(Duration::from_secs_f64(1.0 / f64::from(fps))).await;
                 requests
@@ -810,6 +854,76 @@ mod tests {
         ] {
             assert!(!config.key_log.will_log(label), "{label}");
         }
+    }
+
+    #[tokio::test]
+    async fn cursor_reader_consumes_exact_image_and_mask_before_following_message() {
+        let mut source = &[1, 2, 3, 0, 4, 5, 6, 0, 0x40, 0x7e][..];
+        let shape = read_cursor(&mut source, 1, 0, 2, 1).await.unwrap();
+        assert_eq!(
+            shape,
+            Cursor::Shape {
+                width: 2,
+                height: 1,
+                hot_x: 1,
+                hot_y: 0,
+                bgra: vec![0, 0, 0, 0, 4, 5, 6, 255],
+            }
+        );
+        assert_eq!(source, &[0x7e]);
+        assert_eq!(
+            read_cursor(&mut source, 0, 0, 0, 0).await.unwrap(),
+            Cursor::Hidden
+        );
+        assert_eq!(source, &[0x7e]);
+    }
+
+    #[tokio::test]
+    async fn cursor_reader_rejects_oversized_hotspot_and_truncated_payloads() {
+        let mut source = &[0x7e][..];
+        assert!(
+            read_cursor(&mut source, 0, 0, MAX_WIRE_CURSOR + 1, 1)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("dimensions limit")
+        );
+        assert!(
+            read_cursor(&mut source, 2, 0, 2, 1)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("hot spot")
+        );
+        assert_eq!(source, &[0x7e]);
+        assert!(read_cursor(&mut source, 0, 0, 1, 1).await.is_err());
+        assert!(
+            read_cursor(&mut &[1, 2, 3, 0][..], 0, 0, 1, 1)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn cursor_only_frame_update_does_not_publish_a_new_frame() {
+        let mut wire = vec![0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 1];
+        wire.extend_from_slice(&CURSOR_ENCODING.to_be_bytes());
+        wire.extend_from_slice(&[1, 2, 3, 0, 0x80]);
+        let frame = Frame::new(2, 2).unwrap();
+        let (frames, frame_rx) = watch::channel(Arc::new(frame.clone()));
+        let (cursors, mut cursor_rx) = watch::channel(None);
+        let (requests, mut request_rx) = mpsc::channel(1);
+        let reader = tokio::spawn(async move {
+            read_frames(&wire[..], frame, frames, cursors, requests, 60).await
+        });
+        cursor_rx.changed().await.unwrap();
+        assert!(matches!(
+            cursor_rx.borrow().as_deref(),
+            Some(Cursor::Shape { .. })
+        ));
+        assert!(!frame_rx.has_changed().unwrap());
+        assert_eq!(request_rx.recv().await, Some((true, 2, 2)));
+        assert!(reader.await.unwrap().is_err()); // Fixture ends cleanly at message boundary.
     }
 
     #[tokio::test]
@@ -965,7 +1079,8 @@ mod tests {
         assert!(client.apple);
         let (tx, mut rx) = watch::channel(Arc::new(client.frame.clone()));
         let (_input_tx, input_rx) = mpsc::channel(8);
-        let task = tokio::spawn(client.run(tx, input_rx, 60));
+        let (cursor_tx, _cursor_rx) = watch::channel(None);
+        let task = tokio::spawn(client.run(tx, cursor_tx, input_rx, 60));
         tokio::time::timeout(Duration::from_secs(2), rx.changed())
             .await
             .unwrap()

@@ -74,6 +74,7 @@ async fn main() -> Result<()> {
     })?;
     tls::profile(&args)?;
     let (frames, receiver) = watch::channel(Arc::new(client.frame.clone()));
+    let (cursors, cursor_rx) = watch::channel(None);
     let (inputs, input_rx) = mpsc::channel(256);
     let fatal = Arc::new(Notify::new());
     let mac = match args.keymap {
@@ -93,7 +94,7 @@ async fn main() -> Result<()> {
         read_only: args.read_only,
         mac,
     };
-    let mut vnc = tokio::spawn(client.run(frames, input_rx, args.fps));
+    let mut vnc = tokio::spawn(client.run(frames, cursors, input_rx, args.fps));
     eprintln!(
         "RDP ready on {} (TLS + NLA). mstsc /v:{}",
         args.listen, args.listen
@@ -108,7 +109,7 @@ async fn main() -> Result<()> {
         signal=tokio::signal::ctrl_c()=>signal.context("handling Ctrl-C"),
         result=&mut vnc=>{vnc_completed=true;match result{Ok(result)=>result,Err(error)=>Err(error).context("VNC worker failed")}},
         _=fatal.notified()=>Err(anyhow::anyhow!("input queue exhausted; closing rather than losing key-release events")),
-        result=bridge::run(listener,settings,receiver,inputs.clone(),fatal.clone())=>result,
+        result=bridge::run(listener,settings,receiver,cursor_rx,inputs.clone(),fatal.clone())=>result,
     };
     // Best-effort release before closing the VNC/SSH stream. A dead peer must not
     // prevent cancellation. Dropping the SSH child terminates the helper.
