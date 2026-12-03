@@ -1,8 +1,10 @@
 # Display performance and resolution measurements
 
-Measured on **2026-12-03**, with a synthetic **3024×1964** VNC desktop. The
-complete machine-readable observations are in [performance-results.csv](performance-results.csv);
-the executable measurement is [display_benchmark.rs](../examples/display_benchmark.rs).
+These are **historical measurements** from the original display candidate
+[`45d1a066`](https://github.com/knowlet/rdp2vnc/tree/45d1a0667b4de04a8e0e0d3aab0b1094cf4bf0a1)
+using a synthetic **3024×1964** VNC desktop on **2026-12-03**. The CSV and timing
+ratios describe that commit, not later changes to the renderer or the IronRDP
+pin. See [performance-results.csv](performance-results.csv) for the raw observations.
 
 The measured changing-screen pipeline improved by **212.26× for a 64×64 change**
 and **171.83× for a 128×128 change** in the raw SurfaceBits case. These results do
@@ -154,7 +156,9 @@ or 32.344 ms NSCodec. These medians summarize five native or
 three scaled first-image observations in the CSV; allocations and process caches
 may already be warm. They exclude RDP connection/authentication time.
 
-## Reproduce
+## Reproduce the historical timing set
+
+From a clean checkout of `45d1a0667b4de04a8e0e0d3aab0b1094cf4bf0a1`:
 
 ```sh
 cargo build --release --locked --features benchmark --example display_benchmark
@@ -175,9 +179,9 @@ xvfb-run -a -s '-screen 0 1280x1024x24' /usr/bin/python3 tests/display_e2e.py
 xvfb-run -a -s '-screen 0 1280x1024x24' /usr/bin/python3 tests/display_e2e.py --codec nsc
 ```
 
-## Interoperability evidence
+## Interoperability evidence for the original candidate
 
-The real FreeRDP 3.15 fixture passes initial client-size negotiation, automatic
+At `45d1a066`, the real FreeRDP 3.15 fixture passed initial client-size negotiation, automatic
 800×600 → 640×800 portrait resizing, aspect-preserving black bars, partial
 updates and their restoration, scaled right/bottom edge changes, transformed
 mouse clicks, source desktop resizing, reconnect snapshots, fixed 1024×768 and
@@ -185,7 +189,7 @@ native resolution. It also passes when the client is configured to advertise
 NSCodec without RemoteFX. These checks inspect a rendered synthetic desktop,
 not just a successful handshake.
 
-The existing FreeRDP suite still passes NLA rejection, valid credentials,
+That run also passed NLA rejection, valid credentials,
 keyboard/mouse input, idle-peer admission, unsuccessful-peer input isolation,
 concurrent-client rejection, late-client snapshots and clean backend EOF. The
 actual pinned RDP6 encoder test covers odd 201×399 and 641×481 canvases,

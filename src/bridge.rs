@@ -12,8 +12,8 @@ use ironrdp_pdu::rdp::capability_sets::{
     BitmapCodecs, Codec, CodecProperty, NsCodec, server_codecs_capabilities,
 };
 use ironrdp_server::{
-    BitmapUpdate, ConnectionHandler, ConnectionInfo, Credentials, DesktopSize, DisplayUpdate,
-    KeyboardEvent, MouseEvent, RdpServer, RdpServerDisplay, RdpServerDisplayUpdates,
+    BitmapUpdate, ConnectionHandler, ConnectionInfo, Credentials, DesktopSize, DisplayContext,
+    DisplayUpdate, KeyboardEvent, MouseEvent, RdpServer, RdpServerDisplay, RdpServerDisplayUpdates,
     RdpServerInputHandler, ServerError, ServerErrorExt, ServerResult,
 };
 use std::{
@@ -34,6 +34,16 @@ use tokio::{
 };
 use tokio_rustls::TlsAcceptor;
 
+const MAX_INITIAL_CANVAS_SIDE: u16 = 4096;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Activation {
+    Initial,
+    Confirmed,
+    Running,
+    Rejected,
+}
+
 struct Display {
     frames: watch::Receiver<Arc<Snapshot>>,
     resolution: Resolution,
@@ -41,6 +51,7 @@ struct Display {
     requested: watch::Sender<Option<(u16, u16)>>,
     viewport: Arc<Mutex<Viewport>>,
     admission: Option<Arc<Admission>>,
+    activation: Activation,
 }
 impl Display {
     fn new(frames: watch::Receiver<Arc<Snapshot>>, resolution: Resolution) -> Self {
@@ -62,6 +73,7 @@ impl Display {
                 Viewport::new(source, canvas).expect("validated display size"),
             )),
             admission: None,
+            activation: Activation::Initial,
         }
     }
     fn dimensions(&self) -> (u16, u16) {
@@ -87,6 +99,44 @@ impl Display {
         {
             admission.presentation_ready.store(true, Ordering::Release);
         }
+    }
+
+    fn start_updates(&mut self) -> ServerResult<Box<dyn RdpServerDisplayUpdates>> {
+        if self
+            .admission
+            .as_ref()
+            .is_some_and(|a| !a.admitted.load(Ordering::Acquire))
+        {
+            return Err(ServerError::reason("session admission", "desktop is busy"));
+        }
+        let size = self.dimensions();
+        // The acceptor may already have advertised a client-selected canvas.
+        // Do not send guessed geometry if a client omits the Bitmap capability
+        // (or a future upstream change skips the callback). Require a fresh
+        // confirmation on each activation, not merely once per connection.
+        if self.resolution == Resolution::Auto {
+            if self.activation != Activation::Confirmed {
+                return Err(ServerError::reason(
+                    "RDP canvas",
+                    "missing or inconsistent Bitmap dimensions",
+                ));
+            }
+            self.activation = Activation::Running;
+        }
+        // Updates start after the server drains input buffered during activation.
+        // Do not unlock input earlier, even when the canvas is already known.
+        self.prepare_input(size);
+        Ok(Box::new(Updates {
+            frames: self.frames.clone(),
+            requested: self.requested.subscribe(),
+            resolution: self.resolution,
+            first: true,
+            size,
+            negotiated_size: self.negotiated_size.clone(),
+            viewport: self.viewport.clone(),
+            renderer: Renderer::new(),
+            pending: VecDeque::new(),
+        }))
     }
 }
 
@@ -115,8 +165,26 @@ impl RdpServerDisplay for Display {
         DesktopSize { width, height }
     }
     async fn request_initial_size(&mut self, client: DesktopSize) -> DesktopSize {
-        if self.resolution == Resolution::Auto && valid_canvas(client.width, client.height) {
+        if self.resolution == Resolution::Auto {
             let size = (client.width, client.height);
+            let matches_offer = match self.activation {
+                // A non-resizing client may echo its original dimensions even
+                // when the acceptor has clamped its GCC request. It has not
+                // agreed to the smaller desktop; do not draw into either guess.
+                Activation::Initial => {
+                    client.width <= MAX_INITIAL_CANVAS_SIDE
+                        && client.height <= MAX_INITIAL_CANVAS_SIDE
+                }
+                // A later activation acknowledges OUR previously emitted Resize,
+                // which can exceed the initial ceiling but not the pixel budget.
+                Activation::Running | Activation::Confirmed => size == self.dimensions(),
+                Activation::Rejected => false,
+            };
+            if !matches_offer || !valid_canvas(client.width, client.height) {
+                self.activation = Activation::Rejected;
+                return self.size().await;
+            }
+            self.activation = Activation::Confirmed;
             *self.negotiated_size.lock().expect("display size lock") = Some(size);
             // Reactivation acknowledges a size already emitted by Updates.
             // A newer layout may have arrived in the meantime; preserve it.
@@ -129,9 +197,7 @@ impl RdpServerDisplay for Display {
                 "RDP canvas negotiated; aspect ratio preserved"
             );
         }
-        let size = self.size().await;
-        self.prepare_input((size.width, size.height));
-        size
+        self.size().await
     }
     fn request_layout(&mut self, layout: DisplayControlMonitorLayout) {
         if self.resolution != Resolution::Auto
@@ -160,29 +226,11 @@ impl RdpServerDisplay for Display {
             tracing::info!(width, height, "RDP canvas resize requested");
         }
     }
-    async fn updates(&mut self) -> ServerResult<Box<dyn RdpServerDisplayUpdates>> {
-        if self
-            .admission
-            .as_ref()
-            .is_some_and(|a| !a.admitted.load(Ordering::Acquire))
-        {
-            return Err(ServerError::reason("session admission", "desktop is busy"));
-        }
-        let size = self.dimensions();
-        // Clients without bitmap resize support do not trigger
-        // request_initial_size(). Their fixed/native geometry is ready here.
-        self.prepare_input(size);
-        Ok(Box::new(Updates {
-            frames: self.frames.clone(),
-            requested: self.requested.subscribe(),
-            resolution: self.resolution,
-            first: true,
-            size,
-            negotiated_size: self.negotiated_size.clone(),
-            viewport: self.viewport.clone(),
-            renderer: Renderer::new(),
-            pending: VecDeque::new(),
-        }))
+    async fn updates(
+        &mut self,
+        _ctx: DisplayContext,
+    ) -> ServerResult<Box<dyn RdpServerDisplayUpdates>> {
+        self.start_updates()
     }
 }
 #[async_trait]
@@ -289,8 +337,8 @@ struct AdmittedInput {
 }
 impl RdpServerInputHandler for AdmittedInput {
     fn keyboard(&mut self, event: KeyboardEvent) {
-        // IronRDP dispatches buffered handshake input after authentication but
-        // before request_initial_size(). Discard early input edges; preserve
+        // IronRDP dispatches buffered handshake input after sizing but before
+        // the first display update stream. Discard early input edges; preserve
         // only authenticated lock-state metadata, which emits no VNC event.
         // Otherwise pointer coordinates and held-key state would be wrong.
         if self.admission.accepts_input()
@@ -359,8 +407,8 @@ async fn serve(
         .with_bitmap_codecs(bitmap_codecs(settings.nscodec))
         .with_honor_client_desktop_size((settings.resolution == Resolution::Auto).then_some(
             DesktopSize {
-                width: 4096,
-                height: 4096,
+                width: MAX_INITIAL_CANVAS_SIDE,
+                height: MAX_INITIAL_CANVAS_SIDE,
             },
         ))
         .with_connection_handler(Some(Box::new(Lifecycle(admission.clone()))))
@@ -562,7 +610,7 @@ mod tests {
         frame.pixels[0] = 42;
         let (_tx, rx) = watch::channel(Arc::new(frame.snapshot()));
         let mut display = Display::new(rx, Resolution::Native);
-        let mut updates = display.updates().await.unwrap();
+        let mut updates = display.start_updates().unwrap();
         let screen = next_canvas(&mut *updates, 3840, 2160).await;
         assert_eq!(screen, frame.pixels);
     }
@@ -570,7 +618,7 @@ mod tests {
     async fn resize_precedes_pixels() {
         let (tx, rx) = watch::channel(snapshot(640, 480));
         let mut display = Display::new(rx, Resolution::Native);
-        let mut updates = display.updates().await.unwrap();
+        let mut updates = display.start_updates().unwrap();
         updates.next_update().await.unwrap();
         tx.send_replace(snapshot(800, 600));
         assert!(matches!(
@@ -590,14 +638,14 @@ mod tests {
         tx.send_replace(snapshot(800, 600));
         // Encoder setup must use the same dimensions as initial negotiation.
         assert_eq!(display.size().await.width, 640);
-        let mut updates = display.updates().await.unwrap();
+        let mut updates = display.start_updates().unwrap();
         let Some(DisplayUpdate::Resize(size)) = updates.next_update().await.unwrap() else {
             panic!("resize must precede the new framebuffer")
         };
         assert_eq!((size.width, size.height), (800, 600));
         assert_eq!(display.size().await.width, 800);
         // IronRDP recreates the update stream after resize reactivation.
-        let mut reactivated = display.updates().await.unwrap();
+        let mut reactivated = display.start_updates().unwrap();
         let screen = next_canvas(&mut *reactivated, 800, 600).await;
         assert_eq!(screen, vec![0; 800 * 600 * 4]);
     }
@@ -616,13 +664,13 @@ mod tests {
             .await;
         assert_eq!((size.width, size.height), (640, 480));
         assert_eq!(display.size().await.width, 640);
+        let mut updates = display.start_updates().unwrap();
         let viewport = *display.viewport.lock().unwrap();
         assert_eq!(
             (viewport.content.width, viewport.content.height),
             (640, 320)
         );
         assert_eq!((viewport.content.x, viewport.content.y), (0, 80));
-        let mut updates = display.updates().await.unwrap();
         let screen = next_canvas(&mut *updates, 640, 480).await;
         assert_eq!(&screen[..4], &[0; 4]);
         assert_eq!(&screen[80 * 640 * 4..80 * 640 * 4 + 4], &[11, 22, 33, 0]);
@@ -639,7 +687,7 @@ mod tests {
                 height: 480,
             })
             .await;
-        let mut updates = display.updates().await.unwrap();
+        let mut updates = display.start_updates().unwrap();
         next_canvas(&mut *updates, 640, 480).await;
         frame.fill(0, 0, 64, 64, [11, 22, 33, 0]).unwrap();
         frame.fill(320, 320, 64, 64, [44, 55, 66, 0]).unwrap();
@@ -656,7 +704,7 @@ mod tests {
         drop(updates);
         // IronRDP creates a new stream after deactivation/reactivation.
         display.request_initial_size(size).await;
-        let mut reactivated = display.updates().await.unwrap();
+        let mut reactivated = display.start_updates().unwrap();
         let screen = next_canvas(&mut *reactivated, 800, 800).await;
         assert_eq!(&screen[..4], &[0; 4]);
         assert_eq!(&screen[100 * 800 * 4..100 * 800 * 4 + 4], &[11, 22, 33, 0]);
@@ -673,7 +721,7 @@ mod tests {
                 height: 480,
             })
             .await;
-        let mut updates = display.updates().await.unwrap();
+        let mut updates = display.start_updates().unwrap();
         next_canvas(&mut *updates, 640, 480).await;
         display.request_layout(layout(800, 600));
         let Some(DisplayUpdate::Resize(first_size)) = updates.next_update().await.unwrap() else {
@@ -686,7 +734,7 @@ mod tests {
         let acknowledged = display.request_initial_size(first_size).await;
         assert_eq!((acknowledged.width, acknowledged.height), (800, 600));
         assert_eq!(*display.requested.borrow(), Some((1200, 800)));
-        let mut reactivated = display.updates().await.unwrap();
+        let mut reactivated = display.start_updates().unwrap();
         let Some(DisplayUpdate::Resize(latest_size)) = reactivated.next_update().await.unwrap()
         else {
             panic!("newer requested layout was lost during reactivation");
@@ -709,7 +757,7 @@ mod tests {
         assert_eq!((size.width, size.height), (800, 600));
         display.request_layout(layout(1200, 800));
         assert_eq!(*display.requested.borrow(), None);
-        let mut updates = display.updates().await.unwrap();
+        let mut updates = display.start_updates().unwrap();
         let first = next_canvas(&mut *updates, 800, 600).await;
         assert!(
             first
@@ -735,7 +783,7 @@ mod tests {
         let mut frame = Frame::new(640, 480).unwrap();
         let (tx, rx) = watch::channel(Arc::new(frame.snapshot()));
         let mut display = Display::new(rx, Resolution::Native);
-        let mut updates = display.updates().await.unwrap();
+        let mut updates = display.start_updates().unwrap();
         next_canvas(&mut *updates, 640, 480).await;
         tx.send_replace(Arc::new(frame.snapshot()));
         assert!(
@@ -755,7 +803,7 @@ mod tests {
         let mut frame = Frame::new(640, 480).unwrap();
         let (tx, rx) = watch::channel(Arc::new(frame.snapshot()));
         let mut display = Display::new(rx, Resolution::Native);
-        let mut updates = display.updates().await.unwrap();
+        let mut updates = display.start_updates().unwrap();
         let mut screen = next_canvas(&mut *updates, 640, 480).await;
         frame.fill(0, 0, 64, 64, [11, 22, 33, 0]).unwrap();
         frame.fill(320, 320, 64, 64, [44, 55, 66, 0]).unwrap();
@@ -788,7 +836,10 @@ mod tests {
         display.request_layout(
             DisplayControlMonitorLayout::new(&[
                 MonitorLayoutEntry::new_primary(800, 600).unwrap(),
-                MonitorLayoutEntry::new_secondary(800, 600).unwrap(),
+                MonitorLayoutEntry::new_secondary(800, 600)
+                    .unwrap()
+                    .with_position(800, 0)
+                    .unwrap(),
             ])
             .unwrap(),
         );
@@ -860,8 +911,15 @@ mod tests {
         admission.authenticate();
         assert!(admission.admitted.load(Ordering::Acquire));
         assert!(!admission.presentation_ready.load(Ordering::Acquire));
-        // This is the upstream ordering: admission succeeds, buffered keyboard
-        // and mouse events are dispatched, then initial geometry is negotiated.
+        // The server sizes the display, drains buffered handshake input, then
+        // starts the update stream. Sizing must not unlock the input gate.
+        display
+            .request_initial_size(DesktopSize {
+                width: 400,
+                height: 300,
+            })
+            .await;
+        assert!(!admission.presentation_ready.load(Ordering::Acquire));
         handler.keyboard(KeyboardEvent::Pressed {
             code: 0x1e,
             extended: false,
@@ -880,12 +938,7 @@ mod tests {
             events.try_recv().is_err(),
             "handshake input must not reach VNC"
         );
-        display
-            .request_initial_size(DesktopSize {
-                width: 400,
-                height: 300,
-            })
-            .await;
+        let mut updates = display.start_updates().unwrap();
         assert!(admission.presentation_ready.load(Ordering::Acquire));
         // The ignored early key press did not create a held-key owner.
         handler.keyboard(KeyboardEvent::Released {
@@ -916,7 +969,6 @@ mod tests {
             })
         ));
         display.request_layout(layout(600, 450));
-        let mut updates = display.updates().await.unwrap();
         assert!(matches!(
             updates.next_update().await.unwrap(),
             Some(DisplayUpdate::Resize(_))
@@ -936,6 +988,80 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn auto_never_sends_guessed_pixels_when_an_activation_lacks_confirmation() {
+        let (_frames, rx) = watch::channel(snapshot(1280, 720));
+        let mut display = Display::new(rx, Resolution::Auto);
+        let admission = Arc::new(Admission::new(Arc::new(AtomicBool::new(false))));
+        display.admission = Some(admission.clone());
+        admission.authenticate();
+        // Simulate the old dependency omitting the size callback. Display.size
+        // can still say 1280x720 even when the wire advertises 640x480.
+        assert_eq!(display.size().await.width, 1280);
+        assert!(display.start_updates().is_err());
+        assert!(!admission.accepts_input());
+
+        display
+            .request_initial_size(DesktopSize {
+                width: 640,
+                height: 480,
+            })
+            .await;
+        let mut stream = display.start_updates().unwrap();
+        next_canvas(&mut *stream, 640, 480).await;
+        display.request_layout(layout(400, 300));
+        let Some(DisplayUpdate::Resize(size)) = stream.next_update().await.unwrap() else {
+            panic!("client layout did not trigger resize");
+        };
+        drop(stream);
+        // A stale confirmation from the first activation cannot authorize this one.
+        assert!(display.start_updates().is_err());
+        display.request_initial_size(size).await;
+        let mut stream = display.start_updates().unwrap();
+        next_canvas(&mut *stream, 400, 300).await;
+    }
+
+    #[tokio::test]
+    async fn initial_ceiling_does_not_limit_a_confirmed_dynamic_canvas() {
+        let (_frames, rx) = watch::channel(snapshot(640, 480));
+        let wide = DesktopSize {
+            width: 5000,
+            height: 300,
+        };
+        let mut declined = Display::new(rx.clone(), Resolution::Auto);
+        declined.request_initial_size(wide).await;
+        assert!(declined.start_updates().is_err());
+
+        let mut display = Display::new(rx, Resolution::Auto);
+        display
+            .request_initial_size(DesktopSize {
+                width: 640,
+                height: 480,
+            })
+            .await;
+        let mut stream = display.start_updates().unwrap();
+        display.request_layout(layout(5000, 300));
+        let Some(DisplayUpdate::Resize(offer)) = stream.next_update().await.unwrap() else {
+            panic!("wide dynamic layout was not offered");
+        };
+        assert_eq!(offer, wide);
+        drop(stream);
+        display.request_initial_size(offer).await;
+        let mut stream = display.start_updates().unwrap();
+        next_canvas(&mut *stream, 5000, 300).await;
+        display.request_layout(layout(800, 600));
+        assert!(matches!(
+            stream.next_update().await.unwrap(),
+            Some(DisplayUpdate::Resize(_))
+        ));
+        drop(stream);
+        display.request_initial_size(wide).await;
+        assert!(
+            display.start_updates().is_err(),
+            "stale echo must not replace the latest offer"
+        );
+    }
+
+    #[tokio::test]
     async fn fixed_and_native_display_start_enable_input_without_initial_size_callback() {
         for resolution in [Resolution::Native, Resolution::Fixed(400, 400)] {
             let (_frames, receiver) = watch::channel(snapshot(800, 600));
@@ -951,8 +1077,9 @@ mod tests {
             admission.authenticate();
             handler.mouse(MouseEvent::Move { x: 1, y: 2 });
             assert!(events.try_recv().is_err());
-            // A client with desktop_resize_flag=false skips the callback.
-            let _updates = display.updates().await.unwrap();
+            // These policies advertise server-owned dimensions, so there is no
+            // client-selected canvas to lose when the Bitmap capability is absent.
+            let _updates = display.start_updates().unwrap();
             assert!(admission.presentation_ready.load(Ordering::Acquire));
             let (width, height) = display.dimensions();
             handler.mouse(MouseEvent::Move {
@@ -990,7 +1117,7 @@ mod tests {
             if !authenticated {
                 admission.authenticate();
             }
-            let _updates = display.updates().await.unwrap();
+            let _updates = display.start_updates().unwrap();
             for (code, expected) in [
                 (0x1e, if authenticated { 65 } else { 97 }),
                 (0x4f, if authenticated { 0xffb1 } else { 0xff57 }),
@@ -1019,7 +1146,7 @@ mod tests {
         let mut display = Display::new(rx, Resolution::Native);
         let admission = Arc::new(Admission::new(Arc::new(AtomicBool::new(true))));
         display.admission = Some(admission.clone());
-        assert!(display.updates().await.is_err());
+        assert!(display.start_updates().is_err());
         admission.authenticate();
         display
             .request_initial_size(DesktopSize {
@@ -1028,7 +1155,7 @@ mod tests {
             })
             .await;
         assert!(!admission.presentation_ready.load(Ordering::Acquire));
-        assert!(display.updates().await.is_err());
+        assert!(display.start_updates().is_err());
     }
 
     #[tokio::test]
@@ -1090,7 +1217,7 @@ mod resource_tests {
             admission.authenticate();
             assert!(admission.admitted.load(Ordering::Acquire));
             let mut display = Display::new(receiver.clone(), Resolution::Native);
-            let mut updates = display.updates().await.unwrap();
+            let mut updates = display.start_updates().unwrap();
             let old = Arc::downgrade(&frames.borrow());
             let expected_pixel = frames.borrow().pixel(0, 0)[0];
             let snapshot = super::tests::next_canvas(&mut *updates, 64, 64).await;

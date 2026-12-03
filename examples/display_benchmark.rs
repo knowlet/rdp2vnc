@@ -12,7 +12,7 @@ use bytes::Bytes;
 use ironrdp_pdu::rdp::capability_sets::{CmdFlags, EntropyBits, LargePointerSupportFlags};
 use ironrdp_server::{
     BitmapUpdate, DesktopSize, DisplayUpdate, PixelFormat,
-    bench::encoder::{UpdateEncoder, UpdateEncoderCodecs},
+    bench::encoder::{RemoteFxCodec, UpdateEncoder, UpdateEncoderCodecs},
 };
 use rdp2vnc::{bridge::Renderer, framebuffer::Frame, viewport::Viewport};
 use std::{
@@ -165,7 +165,7 @@ fn encoder(codec: Codec, canvas: (u16, u16)) -> Result<UpdateEncoder> {
     // Do not substitute a toy codec or bypass the upstream framebuffer diff.
     let mut codecs = UpdateEncoderCodecs::new();
     if matches!(codec, Codec::Rfx) {
-        codecs.set_remotefx(Some((EntropyBits::Rlgr3, 3)));
+        codecs.set_remotefx_codec(Some((EntropyBits::Rlgr3, 3, RemoteFxCodec::RemoteFx)));
     } else if matches!(codec, Codec::Nsc) {
         codecs.set_nscodec(Some((1, 3)));
     }

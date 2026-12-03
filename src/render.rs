@@ -202,19 +202,84 @@ fn damage_regions(frame: &Snapshot, previous: &Snapshot) -> Vec<Rect> {
         }
         prior_row = current_row;
     }
-    // Bound packet/encoder overhead for scattered or full-screen motion. This
-    // is a workload fallback, not a lossy frame or damage-list drop.
-    if regions.len() > 128
-        || changed_pixels * 2 > usize::from(frame.width) * usize::from(frame.height)
-    {
-        vec![Rect {
-            x: 0,
-            y: 0,
-            width: frame.width,
-            height: frame.height,
-        }]
-    } else {
-        regions
+    let full = Rect {
+        x: 0,
+        y: 0,
+        width: frame.width,
+        height: frame.height,
+    };
+    if changed_pixels * 2 > usize::from(full.width) * usize::from(full.height) {
+        // The framebuffer already publishes dense motion in a contiguous buffer.
+        return vec![full];
+    }
+    if regions.len() > MAX_DAMAGE_REGIONS {
+        compact_regions(&mut regions);
+        // Adjacent bounding boxes may overlap. Compare the total pixels we'd
+        // actually submit, including any overlap, not their geometric union.
+        if regions.iter().copied().map(area).sum::<i64>() >= area(full) {
+            return vec![full];
+        }
+    }
+    regions
+}
+
+const MAX_DAMAGE_REGIONS: usize = 128;
+
+fn area(rect: Rect) -> i64 {
+    i64::from(rect.width) * i64::from(rect.height)
+}
+
+fn enclosing(a: Rect, b: Rect) -> Rect {
+    let x = a.x.min(b.x);
+    let y = a.y.min(b.y);
+    Rect {
+        x,
+        y,
+        width: (a.x + a.width).max(b.x + b.width) - x,
+        height: (a.y + a.height).max(b.y + b.height) - y,
+    }
+}
+
+/// Bound encoder submissions without turning the 129th isolated tile into a
+/// full redraw. Regions start in scan order; prefer neighboring pairs that add
+/// the fewest pixels. Merging disjoint pairs per pass avoids an all-pairs search.
+fn compact_regions(regions: &mut Vec<Rect>) {
+    while regions.len() > MAX_DAMAGE_REGIONS {
+        let excess = regions.len() - MAX_DAMAGE_REGIONS;
+        let mut pairs: Vec<_> = regions
+            .windows(2)
+            .enumerate()
+            .map(|(i, pair)| {
+                (
+                    area(enclosing(pair[0], pair[1])) - area(pair[0]) - area(pair[1]),
+                    i,
+                )
+            })
+            .collect();
+        pairs.sort_unstable();
+        let mut merge = vec![false; regions.len()];
+        let mut count = 0;
+        for (_, i) in pairs {
+            if (i == 0 || !merge[i - 1]) && !merge[i + 1] {
+                merge[i] = true;
+                count += 1;
+                if count == excess {
+                    break;
+                }
+            }
+        }
+        let mut out = 0;
+        let mut i = 0;
+        while i < regions.len() {
+            regions[out] = if merge[i] {
+                enclosing(regions[i], regions[i + 1])
+            } else {
+                regions[i]
+            };
+            i += if merge[i] { 2 } else { 1 };
+            out += 1;
+        }
+        regions.truncate(out);
     }
 }
 
@@ -486,6 +551,76 @@ mod tests {
                 .render(Arc::new(frame.snapshot()), viewport)
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn fragmented_damage_stays_bounded_without_a_129th_tile_full_redraw() {
+        let (width, height) = (2048, 1152);
+        let mut frame = Frame::new(width, height).unwrap();
+        let viewport = Viewport::new((width, height), (width, height)).unwrap();
+        let mut renderer = Renderer::new();
+        let mut screen = vec![0; frame.pixels.len()];
+        apply(
+            &mut screen,
+            width,
+            renderer.render(Arc::new(frame.snapshot()), viewport),
+        );
+
+        let checkerboard: Vec<_> = (0..height / TILE_SIZE)
+            .flat_map(|y| (0..width / TILE_SIZE).map(move |x| (x, y)))
+            .filter(|(x, y)| (x + y) % 2 == 0)
+            .collect();
+        let tile_bytes = usize::from(TILE_SIZE).pow(2) * 4;
+        for (count, color) in [(128, 1), (129, 2), (checkerboard.len(), 3)] {
+            // Change all selected tiles again (not just the newly added one).
+            for &(x, y) in &checkerboard[..count] {
+                frame
+                    .fill(
+                        x * TILE_SIZE,
+                        y * TILE_SIZE,
+                        TILE_SIZE,
+                        TILE_SIZE,
+                        [color; 4],
+                    )
+                    .unwrap();
+            }
+            let updates = renderer.render(Arc::new(frame.snapshot()), viewport);
+            let bytes: usize = updates.iter().map(|update| update.data.len()).sum();
+            assert!(updates.len() <= MAX_DAMAGE_REGIONS);
+            if count == 128 {
+                assert_eq!(bytes, 128 * tile_bytes);
+            } else if count == 129 {
+                // One pair needs one unchanged tile between its two neighbors.
+                assert_eq!(bytes, 130 * tile_bytes);
+            } else {
+                // Multiple compaction passes at exactly 50% dirty coverage.
+                assert!(bytes < frame.pixels.len());
+            }
+            apply(&mut screen, width, updates);
+            assert_eq!(screen, frame.pixels);
+        }
+
+        // Exceed 50%: the dense two-band path remains intact and reconstructs
+        // the complete picture, including the interleaved unchanged squares.
+        for &(x, y) in &checkerboard {
+            frame
+                .fill(x * TILE_SIZE, y * TILE_SIZE, TILE_SIZE, TILE_SIZE, [4; 4])
+                .unwrap();
+        }
+        frame
+            .fill(TILE_SIZE, 0, TILE_SIZE, TILE_SIZE, [5; 4])
+            .unwrap();
+        let updates = renderer.render(Arc::new(frame.snapshot()), viewport);
+        assert_eq!(updates.len(), 2);
+        assert_eq!(
+            updates
+                .iter()
+                .map(|update| update.data.len())
+                .sum::<usize>(),
+            frame.pixels.len()
+        );
+        apply(&mut screen, width, updates);
+        assert_eq!(screen, frame.pixels);
     }
 
     #[test]

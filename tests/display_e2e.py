@@ -184,6 +184,7 @@ def click_maps_to(fixture: DisplayFixture, window: str, x: int, y: int,
 
 
 def scenario(client: str, mode: str, root: Path, codec: str) -> None:
+    non_resizing = mode == "auto-no-resize"
     fixture = DisplayFixture()
     processes: list[subprocess.Popen] = []
     with socket.socket() as reservation:
@@ -191,6 +192,10 @@ def scenario(client: str, mode: str, root: Path, codec: str) -> None:
         port = reservation.getsockname()[1]
     env = dict(os.environ, XDG_DATA_HOME=str(root / "data"),
                RDP2VNC_RDP_PASSWORD="display-fixture-only-password")
+    if non_resizing:
+        # Check the negotiated Bitmap flag in addition to visible output. Merely
+        # omitting /dynamic-resolution does not clear that capability.
+        env["RUST_LOG"] = "rdp2vnc=info,ironrdp_server::server=debug"
     gateway_log = root / f"gateway-{mode}.log"
     viewer_log = root / f"viewer-{mode}.log"
     try:
@@ -199,13 +204,15 @@ def scenario(client: str, mode: str, root: Path, codec: str) -> None:
                 os.environ.get("RDP2VNC_BINARY", "target/debug/rdp2vnc"),
                 f"127.0.0.1:{fixture.port}", "--auth", "none", "--listen",
                 f"127.0.0.1:{port}", "--rdp-username", "ci", "--fps", "30",
-                "--resolution", mode,
+                "--resolution", "auto" if non_resizing else mode,
             ], env=env, stdout=output, stderr=subprocess.STDOUT)
         processes.append(gateway)
         until(lambda: "RDP ready" in gateway_log.read_text(), "gateway did not become ready")
         common = [client, f"/v:127.0.0.1:{port}", "/u:ci", "/cert:ignore", "/sec:nla",
-                  "/p:display-fixture-only-password", "/size:800x600", "/bpp:32",
-                  "/gdi:sw", "/log-level:INFO", "-decorations", "/dynamic-resolution"]
+                  "/p:display-fixture-only-password", "/bpp:32",
+                  "/gdi:sw", "/log-level:INFO", "-decorations"]
+        common += (["/size:400x300", "/tune:DesktopResize:off"] if non_resizing
+                   else ["/size:800x600", "/dynamic-resolution"])
         if codec == "nsc":
             # Advertise NSCodec without RemoteFX/RDPGFX so this exercises the
             # legacy NSCodec path used by some Windows App clients.
@@ -219,7 +226,18 @@ def scenario(client: str, mode: str, root: Path, codec: str) -> None:
                                      capture_output=True).returncode == 0, "FreeRDP window did not open")
         window = window_for(viewer)
         subprocess.run(["xdotool", "windowmove", window, "0", "0"], check=True)
-        if mode == "auto":
+        if non_resizing:
+            until(lambda: "Desktop resize is not supported by the client" in gateway_log.read_text(),
+                  "fixture client did not confirm desktopResizeFlag=0")
+            until(lambda: assert_canvas(window, 400, 300, (0, 25, 400, 250)),
+                  "non-resizing client did not receive its requested, letterboxed first frame")
+            click_maps_to(fixture, window, 399, 274, 639, 399)
+            # The source resizes, but this client never requests another canvas.
+            fixture.resize(800, 600)
+            until(lambda: assert_canvas(window, 400, 300, (0, 0, 400, 300), OTHER),
+                  "source resize changed the fixed client canvas or left stale bars")
+            click_maps_to(fixture, window, 399, 299, 799, 599)
+        elif mode == "auto":
             until(lambda: assert_canvas(window, 800, 600, (0, 50, 800, 500)),
                   "initial client resolution did not preserve aspect with black bars")
             click_maps_to(fixture, window, 400, 300, 320, 200)
@@ -281,7 +299,7 @@ def main() -> None:
     client = shutil.which("xfreerdp3") or shutil.which("xfreerdp")
     assert client, "install freerdp3-x11"
     with tempfile.TemporaryDirectory(prefix="rdp2vnc-display-e2e-") as temporary:
-        for mode in ("auto", "native", "1024x768"):
+        for mode in ("auto", "auto-no-resize", "native", "1024x768"):
             scenario(client, mode, Path(temporary), args.codec)
     print("PASS: initial client resolution; aspect ratio; dirty updates; pointer transform; "
           "dynamic orientation; source resize; reconnect; native and fixed resolution")

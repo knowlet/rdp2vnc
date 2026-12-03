@@ -25,9 +25,9 @@ des = { version = "0.9", features = ["zeroize"] }
 directories = "6"
 flate2 = "1"
 getrandom = "0.4"
-ironrdp-server = { git = "https://github.com/Devolutions/IronRDP", rev = "8e76c3168da578826d8fd707503655ea16bd3392", default-features = false, features = ["helper", "nscodec"] }
-ironrdp-displaycontrol = { git = "https://github.com/Devolutions/IronRDP", rev = "8e76c3168da578826d8fd707503655ea16bd3392" }
-ironrdp-pdu = { git = "https://github.com/Devolutions/IronRDP", rev = "8e76c3168da578826d8fd707503655ea16bd3392" }
+ironrdp-server = { git = "https://github.com/Devolutions/IronRDP", rev = "1f4dee6bb95366a35fe5d3fac308089626bab610", default-features = false, features = ["helper", "nscodec"] }
+ironrdp-displaycontrol = { git = "https://github.com/Devolutions/IronRDP", rev = "1f4dee6bb95366a35fe5d3fac308089626bab610" }
+ironrdp-pdu = { git = "https://github.com/Devolutions/IronRDP", rev = "1f4dee6bb95366a35fe5d3fac308089626bab610" }
 md-5 = "0.11"
 num-bigint = "0.5"
 ratatui = "0.30"

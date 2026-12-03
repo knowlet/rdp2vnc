@@ -20,17 +20,24 @@ Keep test existence, test execution, and physical-device validation separate. Th
 
 ## Automatic resolution compatibility
 
-`--resolution auto` requires the RDP client to enable desktop resizing in its
-Bitmap capability set (`desktop_resize_flag`). The pinned IronRDP version honors
-the initial client dimensions before capability processing, but skips the display
-handler's size callback when this flag is disabled. If the client requests a size
-different from the VNC desktop while disabling resizing, automatic mode can produce
-a negotiation mismatch.
+In `--resolution auto`, the client can choose its **initial** canvas without
+supporting **later** desktop resizes. The pinned [IronRDP activation
+fix](https://github.com/Devolutions/IronRDP/commit/1f4dee6bb95366a35fe5d3fac308089626bab610)
+delivers the client's confirmed Bitmap dimensions even with
+`desktop_resize_flag=false`. The bridge scales the whole VNC image into that
+canvas and maps pointer input through the same geometry. A source resize does
+not change an auto client's canvas. Without a valid Bitmap confirmation,
+auto mode stops the session instead of guessing its dimensions. This also
+applies when a non-resizing client confirms its original size above the
+4096-pixel initial side limit instead of the server's capped offer: choose
+a client resolution at or below the limit and reconnect. A subsequent dynamic
+layout may exceed 4096 on one side within the regular side and area budgets.
 
-For clients that disable desktop resizing, use `--resolution native` or a fixed
-canvas such as `--resolution 1600x900`. Fixed canvases retain the source aspect
-ratio with black bars and do not require dynamic resize support. These settings
-control RDP presentation; they do not change the Mac's physical display resolution.
+Changing the canvas during a session still requires the client to send a
+single-monitor Display Control request. These settings control the RDP
+presentation, not the Mac's physical resolution. The loopback FreeRDP fixture
+checks a 400×300 non-resizing client against a 640×400 source; it is not a
+physical iPad test.
 
 ## Physical Mac + mstsc checklist
 
